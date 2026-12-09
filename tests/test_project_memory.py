@@ -1,4 +1,5 @@
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -27,11 +28,13 @@ from _links import (  # noqa: E402
 )
 
 
-def make_home_env(home: Path | None) -> dict[str, str]:
+def make_home_env(home: Path | None, extra: dict[str, str] | None = None) -> dict[str, str]:
     env = os.environ.copy()
     if home is not None:
         env["HOME"] = str(home)
         env["USERPROFILE"] = str(home)
+    if extra:
+        env.update(extra)
     return env
 
 
@@ -44,22 +47,27 @@ def run_validator(*args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def run_pm(*args: str, home: Path | None = None, pm_script: Path = PM_CLI) -> subprocess.CompletedProcess[str]:
+def run_pm(
+    *args: str,
+    home: Path | None = None,
+    pm_script: Path = PM_CLI,
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, str(pm_script), *args],
         capture_output=True,
         text=True,
-        env=make_home_env(home),
+        env=make_home_env(home, extra_env),
         check=False,
     )
 
 
-def run_installer(home: Path, *args: str) -> subprocess.CompletedProcess[str]:
+def run_installer(home: Path, *args: str, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, str(INSTALLER_PY), *args],
         capture_output=True,
         text=True,
-        env=make_home_env(home),
+        env=make_home_env(home, extra_env),
         check=False,
     )
 
@@ -432,7 +440,7 @@ class TestInstaller(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(ver.returncode, 0, msg=ver.stderr)
-            self.assertIn("project-memory 1.1.0", ver.stdout)
+            self.assertIn("project-memory 1.1.1", ver.stdout)
 
             dry = subprocess.run(
                 ["bash", str(INSTALLER_SH), "--dry-run"],
@@ -453,6 +461,42 @@ class TestInstaller(unittest.TestCase):
             with self.assertRaises(ValueError):
                 remove_link_safely(real_dir)
             self.assertTrue(real_dir.is_dir())
+
+    def test_opencode_target_installs_skill_and_command_and_uninstalls_safely(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            oc_dir = root / "custom-opencode"
+            env = {"OPENCODE_CONFIG_DIR": str(oc_dir)}
+
+            first = run_installer(home, "--target", "opencode", extra_env=env)
+            self.assertEqual(first.returncode, 0, msg=first.stderr)
+            skill_dest = oc_dir / "skills" / "project-memory"
+            cmd_dest = oc_dir / "commands" / "project-memory.md"
+            self.assertTrue(is_link_or_junction(skill_dest))
+            self.assertTrue(cmd_dest.is_file())
+            self.assertIn("$ARGUMENTS", cmd_dest.read_text(encoding="utf-8"))
+
+            second = run_installer(home, "--target", "opencode", extra_env=env)
+            self.assertEqual(second.returncode, 0, msg=second.stderr)
+            self.assertIn("already linked", second.stdout)
+
+            uninst = run_installer(home, "--uninstall", "--target", "opencode", extra_env=env)
+            self.assertEqual(uninst.returncode, 0, msg=uninst.stderr)
+            self.assertFalse(skill_dest.exists())
+            self.assertFalse(cmd_dest.exists())
+
+            # Customized command file must NOT be deleted on uninstall without --force
+            cmd_dest.parent.mkdir(parents=True, exist_ok=True)
+            cmd_dest.write_text("---\ndescription: Custom\n---\nMy custom command\n", encoding="utf-8")
+            keep = run_installer(home, "--uninstall", "--target", "opencode", extra_env=env)
+            self.assertEqual(keep.returncode, 0, msg=keep.stderr)
+            self.assertTrue(cmd_dest.is_file())
+            self.assertIn("customized", keep.stdout)
+
+            forced = run_installer(home, "--uninstall", "--force", "--target", "opencode", extra_env=env)
+            self.assertEqual(forced.returncode, 0, msg=forced.stderr)
+            self.assertFalse(cmd_dest.exists())
 
     def test_refuses_to_overwrite_existing_directory(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -655,7 +699,7 @@ class TestDoctorAndUpdate(unittest.TestCase):
             shutil.copytree(SKILL_DIR, work1 / "skills" / "project-memory")
             skill_md_1 = work1 / "skills" / "project-memory" / "SKILL.md"
             skill_md_1.write_text(
-                skill_md_1.read_text(encoding="utf-8").replace("version: 1.1.0", "version: 1.0.9"),
+                re.sub(r"version:\s*\S+", "version: 1.0.9", skill_md_1.read_text(encoding="utf-8"), count=1),
                 encoding="utf-8",
             )
             git(work1, "add", ".")
@@ -670,7 +714,7 @@ class TestDoctorAndUpdate(unittest.TestCase):
             self.assertEqual(res_clone.returncode, 0, msg=res_clone.stderr)
             skill_md_2 = work2 / "skills" / "project-memory" / "SKILL.md"
             skill_md_2.write_text(
-                skill_md_2.read_text(encoding="utf-8").replace("version: 1.0.9", "version: 1.1.0"),
+                re.sub(r"version:\s*\S+", "version: 1.1.0", skill_md_2.read_text(encoding="utf-8"), count=1),
                 encoding="utf-8",
             )
             git(work2, "add", ".")
@@ -710,6 +754,34 @@ class TestDoctorAndUpdate(unittest.TestCase):
             self.assertEqual(res.returncode, 0, msg=res.stderr)
             self.assertIn("standalone non-git copy", res.stdout)
             self.assertIn("npx skills add Harsya1/project-memory", res.stdout)
+
+    def test_doctor_checks_opencode_slash_command_present_missing_and_stale(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            oc_dir = root / "opencode-cfg"
+            oc_dir.mkdir(parents=True)
+            env = {"OPENCODE_CONFIG_DIR": str(oc_dir)}
+
+            # Missing command -> WARN
+            missing = run_pm("doctor", home=home, extra_env=env)
+            self.assertEqual(missing.returncode, 0, msg=missing.stdout + missing.stderr)
+            self.assertIn("[opencode] slash command missing", missing.stdout)
+
+            # Installed via install.py -> PASS
+            inst = run_installer(home, "--target", "opencode", extra_env=env)
+            self.assertEqual(inst.returncode, 0, msg=inst.stderr)
+            ok = run_pm("doctor", home=home, extra_env=env)
+            self.assertEqual(ok.returncode, 0, msg=ok.stdout + ok.stderr)
+            self.assertIn("[opencode] slash command installed", ok.stdout)
+
+            # Stale / modified copy -> WARN
+            cmd_dest = oc_dir / "commands" / "project-memory.md"
+            cmd_dest.unlink()
+            cmd_dest.write_text("---\ndescription: Old\n---\nStale\n", encoding="utf-8")
+            stale = run_pm("doctor", home=home, extra_env=env)
+            self.assertEqual(stale.returncode, 0, msg=stale.stdout + stale.stderr)
+            self.assertIn("differs from bundled asset", stale.stdout)
 
 
 if __name__ == "__main__":

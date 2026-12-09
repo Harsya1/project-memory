@@ -101,3 +101,45 @@ def remove_link_safely(path: Path) -> None:
         except OSError:
             pass
     path.unlink()
+
+
+def create_file_link_or_copy(dest: Path, src: Path) -> str:
+    """Link a single file (POSIX/privileged Windows symlink), falling back to copy on Windows/UNC.
+
+    Returns one of: "symlink", "copy".
+    """
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    abs_src = src.resolve()
+
+    if os.name != "nt":
+        os.symlink(str(abs_src), str(dest))
+        return "symlink"
+
+    if is_unc_path(abs_src) or is_unc_path(dest):
+        shutil.copy2(abs_src, dest)
+        return "copy"
+
+    try:
+        os.symlink(str(abs_src), str(dest))
+        return "symlink"
+    except OSError:
+        shutil.copy2(abs_src, dest)
+        return "copy"
+
+
+def file_matches_source(dest: Path, src: Path) -> bool:
+    """Return True if dest links to src or is an exact byte-for-byte copy of src."""
+    if dest.is_symlink():
+        if not dest.exists():
+            return False
+        try:
+            return dest.resolve() == src.resolve()
+        except OSError:
+            return False
+    if dest.is_file() and src.is_file():
+        try:
+            return dest.read_bytes() == src.read_bytes()
+        except OSError:
+            return False
+    return False
+

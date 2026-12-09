@@ -43,11 +43,17 @@ python install.py        # uses NTFS Directory Junction (no Admin required)
 Options supported by both `install.py` and `./install.sh`:
 
 ```bash
-python3 install.py --target antigravity,claude,hermes,agents
+python3 install.py --target antigravity,claude,hermes,opencode,agents
 python3 install.py --all
 python3 install.py --copy              # standalone copy fallback (e.g. non-NTFS drives)
 python3 install.py --uninstall         # safely removes repo links (--force for copies)
 python3 install.py --version
+```
+
+**WSL repo + Windows OpenCode:** If `opencode` is installed on Windows while your clone lives in WSL, run from Windows PowerShell so `%USERPROFILE%\.config\opencode\commands\project-memory.md` is installed (UNC paths automatically fall back to copy):
+
+```powershell
+python \\wsl.localhost\Ubuntu\home\<user>\projects\project-memory\install.py --target opencode
 ```
 
 > **Boundary:** `install.py` manages **machine-level** global harness installations (`~/.gemini`, `~/.claude`, `~/.hermes`, `~/.agents`), while `pm.py wire` manages **repo-level** plumbing (`.claude/skills/<slug>`, `AGENTS.md`, Hermes project trust). Both share `skills/project-memory/scripts/_links.py`.
@@ -58,7 +64,8 @@ python3 install.py --version
 | :--- | :--- | :--- |
 | **Antigravity / Gemini CLI** | `~/.gemini/config/skills/` | `.agents/skills/` |
 | **Hermes Agent** | `~/.hermes/skills/` | `.agents/skills/` |
-| **Codex / Cursor / OpenCode** | `~/.agents/skills/` | `.agents/skills/` |
+| **OpenCode** | `~/.config/opencode/skills/` + `commands/project-memory.md` (`/`) | `.agents/skills/` |
+| **Codex / Cursor** | `~/.agents/skills/` | `.agents/skills/` |
 | **Claude Code** | `~/.claude/skills/` | `.claude/skills/` *(symlink to `.agents/skills/`)* |
 
 For repos that also use **Claude Code**, expose each skill without duplicating files:

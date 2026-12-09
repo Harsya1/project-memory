@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -12,12 +13,15 @@ SKILL_NAME = "project-memory"
 REPO_DIR = Path(__file__).resolve().parent
 SRC_DIR = REPO_DIR / "skills" / SKILL_NAME
 SCRIPTS_DIR = SRC_DIR / "scripts"
+OPENCODE_CMD_SRC = SRC_DIR / "assets" / "opencode-command.md"
 
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from _links import (  # noqa: E402
     create_dir_link,
+    create_file_link_or_copy,
+    file_matches_source,
     is_dangling_link,
     is_link_or_junction,
     link_matches_target,
@@ -26,7 +30,7 @@ from _links import (  # noqa: E402
 )
 from validate import parse_frontmatter  # noqa: E402
 
-ALL_TARGET_NAMES = ("antigravity", "claude", "hermes", "agents")
+ALL_TARGET_NAMES = ("antigravity", "claude", "hermes", "opencode", "agents")
 
 
 def read_bundled_version() -> str:
@@ -43,11 +47,19 @@ def read_bundled_version() -> str:
     return fields.get("version", "unknown") or "unknown"
 
 
+def opencode_config_dir(home: Path) -> Path:
+    override = os.environ.get("OPENCODE_CONFIG_DIR", "").strip()
+    if override:
+        return Path(os.path.expanduser(override))
+    return home / ".config" / "opencode"
+
+
 def target_dest(name: str, home: Path) -> Path:
     mapping = {
         "antigravity": home / ".gemini" / "config" / "skills" / SKILL_NAME,
         "claude": home / ".claude" / "skills" / SKILL_NAME,
         "hermes": home / ".hermes" / "skills" / SKILL_NAME,
+        "opencode": opencode_config_dir(home) / "skills" / SKILL_NAME,
         "agents": home / ".agents" / "skills" / SKILL_NAME,
     }
     if name not in mapping:
@@ -63,8 +75,82 @@ def detect_targets(home: Path) -> list[str]:
         targets.append("claude")
     if (home / ".hermes").is_dir():
         targets.append("hermes")
+    if os.environ.get("OPENCODE_CONFIG_DIR", "").strip() or (home / ".config" / "opencode").is_dir() or shutil.which("opencode"):
+        targets.append("opencode")
     targets.append("agents")
     return targets
+
+
+def handle_opencode_command(home: Path, args: argparse.Namespace) -> int:
+    if not OPENCODE_CMD_SRC.is_file():
+        print(f"ERROR    [opencode:cmd] asset not found: {OPENCODE_CMD_SRC}", file=sys.stderr)
+        return 1
+    cmd_dest = opencode_config_dir(home) / "commands" / f"{SKILL_NAME}.md"
+
+    if args.uninstall:
+        if cmd_dest.is_symlink():
+            if link_matches_target(cmd_dest, OPENCODE_CMD_SRC) or (
+                is_dangling_link(cmd_dest) and read_link_target(cmd_dest) == str(OPENCODE_CMD_SRC)
+            ):
+                if args.dry_run:
+                    print(f"[dry-run] remove command link {cmd_dest}")
+                else:
+                    cmd_dest.unlink()
+                    print(f"REMOVED  [opencode:cmd] {cmd_dest}")
+            else:
+                print(f"SKIP     [opencode:cmd] {cmd_dest} points elsewhere ({read_link_target(cmd_dest)})")
+        elif cmd_dest.is_file():
+            if file_matches_source(cmd_dest, OPENCODE_CMD_SRC) or args.force:
+                if args.dry_run:
+                    print(f"[dry-run] rm {cmd_dest}")
+                else:
+                    cmd_dest.unlink()
+                    print(f"REMOVED  [opencode:cmd] {cmd_dest}")
+            else:
+                print(f"SKIP     [opencode:cmd] {cmd_dest} was customized (pass --force to remove)")
+        else:
+            print(f"SKIP     [opencode:cmd] {cmd_dest} not installed")
+        return 0
+
+    if cmd_dest.is_symlink():
+        if link_matches_target(cmd_dest, OPENCODE_CMD_SRC):
+            print(f"OK       [opencode:cmd] already linked: {cmd_dest}")
+            return 0
+        print(
+            f"ERROR    [opencode:cmd] {cmd_dest} already links to {read_link_target(cmd_dest)} (refusing to overwrite)",
+            file=sys.stderr,
+        )
+        return 1
+    if cmd_dest.exists():
+        if file_matches_source(cmd_dest, OPENCODE_CMD_SRC):
+            print(f"OK       [opencode:cmd] already installed: {cmd_dest}")
+            return 0
+        if args.force and cmd_dest.is_file():
+            if args.dry_run:
+                print(f"[dry-run] overwrite {cmd_dest} <- {OPENCODE_CMD_SRC}")
+                return 0
+            shutil.copy2(OPENCODE_CMD_SRC, cmd_dest)
+            print(f"UPDATED  [opencode:cmd] {cmd_dest} <- {OPENCODE_CMD_SRC}")
+            return 0
+        print(
+            f"ERROR    [opencode:cmd] {cmd_dest} exists with different content (pass --force to overwrite)",
+            file=sys.stderr,
+        )
+        return 1
+
+    if args.dry_run:
+        mode = "copy" if args.copy else "link"
+        print(f"[dry-run] {mode} {OPENCODE_CMD_SRC} -> {cmd_dest}")
+        return 0
+    if args.copy:
+        cmd_dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(OPENCODE_CMD_SRC, cmd_dest)
+        print(f"COPIED   [opencode:cmd] {cmd_dest} <- {OPENCODE_CMD_SRC}")
+        return 0
+    mode = create_file_link_or_copy(cmd_dest, OPENCODE_CMD_SRC)
+    label = "COPIED" if mode == "copy" else "LINKED"
+    print(f"{label:8s} [opencode:cmd] {cmd_dest} -> {OPENCODE_CMD_SRC}")
+    return 0
 
 
 def is_copied_project_memory(dest: Path) -> bool:
@@ -87,7 +173,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--target",
-        help="Comma-separated subset of targets: antigravity,claude,hermes,agents",
+        help="Comma-separated subset of targets: antigravity,claude,hermes,opencode,agents",
     )
     parser.add_argument(
         "--all",
@@ -169,6 +255,8 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"SKIP     [{name}] {dest} is not a link (left untouched){hint}")
             else:
                 print(f"SKIP     [{name}] {dest} not installed")
+            if name == "opencode" and handle_opencode_command(home, args) != 0:
+                status = 1
             continue
 
         if is_link_or_junction(dest):
@@ -202,6 +290,8 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 label = "COPIED (UNC fallback)" if mode == "copy" else f"LINKED ({mode})"
                 print(f"{label:8s} [{name}] {dest} -> {SRC_DIR}")
+        if name == "opencode" and handle_opencode_command(home, args) != 0:
+            status = 1
 
     return status
 
