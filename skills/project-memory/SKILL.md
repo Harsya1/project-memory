@@ -1,79 +1,92 @@
 ---
 name: project-memory
-description: Use when capturing or updating project memory in SKILL.md.
+description: Use when creating or updating workflow or project SKILL.md.
+version: 1.0.1
 license: MIT
 platforms: [linux, macos, windows]
 ---
 
 # Project Memory
 
-Maintain a repository's shared project skill at `.agents/skills/<project-slug>/SKILL.md` (with optional `references/*.md`) as the verified source of truth across all AI coding harnesses.
-Every claim written must match the current repository on disk; updates build continuously on existing project/domain skills while replacing and pruning stale rules instead of accumulating changelog sediment.
+Extract and maintain **actionable procedural skills** across AI coding harnesses—defaulting to specific topic/workflow skills at `.agents/skills/<topic-slug>/SKILL.md` (such as `api-be-fe-integration` or `bff-api-development`), plus an optional cross-cutting repo baseline at `.agents/skills/<repo-slug>/SKILL.md`.
+Skills are executable playbooks distilled from real tasks, not passive Obsidian-style wiki notes. Every claim and snippet must match the current repository on disk; updates replace and prune stale rules instead of accumulating changelog sediment.
 
 ## When to Use
 
-- Bootstrapping project memory after initial setup or several foundational tasks
-- Capturing recurring architectural invariants, domain rules, or non-obvious code boundaries
-- Recording verified build, test, typecheck, or runtime gotchas that caused real failures
-- Persisting repeated user corrections so future sessions and other harnesses do not repeat them
-- Pruning or updating an existing project skill after a refactor, migration, or milestone
+- After solving a non-trivial workflow, integration, UI pattern, or debugging task worth reusing
+- After repeated user corrections on a domain, API contract, or build/test trap
+- When bootstrapping or updating cross-cutting repo invariants that span multiple workflows
+- When pruning or sharpening an existing skill after a refactor, migration, or milestone
 
 **Do NOT use for:**
+- Passive folder inventories, architecture essays, or Obsidian-style notes without actionable steps or checks
 - One-off fixes or temporary workarounds that will not recur
 - Generic language, framework, or library knowledge the agent already knows
 - Unverified assumptions from chat history that were not checked against the repo
 - Transient broken commits, unfixed regressions at HEAD, or commit hashes (report them directly to the user instead)
 - Chronological session diaries, task logs, or "Phase X DONE" progress snapshots
 
-## Canonical Layout & Cross-Harness Wiring
+## Canonical Layout & Target Selection
 
 ```text
 <target-repo>/
 └── .agents/
     └── skills/
-        └── <project-slug>/
-            ├── SKILL.md          # Required: concise current truth (target <= 200 lines)
-            └── references/       # Optional: deep specs, API matrices, or long guides
+        ├── <topic-slug>/        # Default: procedural workflow skill (e.g. api-be-fe-integration, bff-api-development)
+        │   ├── SKILL.md         # Required (target <= 200 lines)
+        │   └── references/      # Optional deep specs, payloads, or schemas
+        └── <repo-slug>/         # Optional: cross-cutting repo baseline only
+            └── SKILL.md
 ```
 
-- **Naming:** `<project-slug>` must match frontmatter `name` (`a-z`, `0-9`, `-`, max 64 chars). Use one canonical skill per repo unless distinct sub-domains truly need separate skills.
+Choose the target before writing:
+
+| What you solved or learned | Target path | Template |
+| :--- | :--- | :--- |
+| Reusable workflow, integration, UI pattern, or debugging playbook | `.agents/skills/<topic-slug>/SKILL.md` *(primary default)* | [workflow-skill-template.md](./references/workflow-skill-template.md) |
+| Cross-cutting repo invariants, global commands, or non-obvious boundaries | `.agents/skills/<repo-slug>/SKILL.md` *(optional baseline)* | [project-skill-template.md](./references/project-skill-template.md) |
+| Already covered by an existing skill in `.agents/skills/` | **Patch that existing skill in place** (never create `-v2` or overlapping siblings) | Existing file |
+| Reusable across multiple repos *(only when user explicitly requests global scope)* | `~/.agents/skills/<topic-slug>/SKILL.md` | [workflow-skill-template.md](./references/workflow-skill-template.md) |
+
+- **Naming:** Use specific, kebab-case workflow slugs (`a-z`, `0-9`, `-`, max 64 chars) such as `api-be-fe-integration`, `bff-api-development`, or `cms-form-builder`—never generic slugs (`notes`, `misc`, `project-info`) and never flat `.md` files (`<topic-slug>.md` is NOT auto-discovered across harnesses).
 - **Native discovery:** Antigravity, Gemini CLI, Hermes Agent, Codex, Cursor, and OpenCode discover `.agents/skills/*/SKILL.md` directly.
-- **Claude Code bridge (optional, only if repo uses Claude Code):** expose the same skill via relative symlink instead of copying files:
+- **Claude Code bridge (optional, only if repo uses Claude Code):** expose each skill via relative symlink instead of copying files:
   ```bash
-  mkdir -p .claude/skills && ln -sfn ../../.agents/skills/<project-slug> .claude/skills/<project-slug>
+  mkdir -p .claude/skills && ln -sfn ../../.agents/skills/<skill-slug> .claude/skills/<skill-slug>
   ```
-- **Trigger reminder (optional):** add a 2-line section in the repo's `AGENTS.md` (and `CLAUDE.md` if present) instructing agents to run `project-memory` after major milestones or repeated corrections.
+- **Trigger reminder (optional):** add a 2-line section in the repo's `AGENTS.md` (and `CLAUDE.md` if present) instructing agents to run `project-memory` after non-trivial workflows, milestones, or repeated corrections.
 
 ## Procedure
 
-### 1. Survey Existing Memory
+### 1. Survey Existing Skills & Choose Target
 Search `.agents/skills/`, `.claude/skills/`, `AGENTS.md`, and any active companion or legacy global skills for this repo.
-- If `.agents/skills/<project-slug>/SKILL.md` already exists, extend and prune it in place. Never create versioned sibling copies (`-v2`, `-v3`).
-- If other project or domain skills already exist (in-repo or global), read them first without deleting or forcing removal. Note what they already cover accurately, what gaps need deeper repo-level detail, and where older claims conflict with current code.
-- Check git visibility (`git check-ignore -q .agents/skills/<project-slug>/SKILL.md`). If gitignored, flag it to the user so they can decide between local-only memory or un-ignoring `.agents/skills/`.
-- Completion criterion: target path `<repo>/.agents/skills/<project-slug>/SKILL.md`, gitignore status, and existing companion/legacy skill coverage checked.
+- Apply the **Target Selection** table above: extend and prune an existing skill in place whenever its scope already covers the topic; create a new `<topic-slug>/SKILL.md` only for a distinct, reusable workflow. Never create versioned sibling copies (`-v2`, `-v3`).
+- If companion or legacy skills already exist (in-repo or global), read them first without deleting or forcing removal. Note what they already cover accurately, what gaps need sharper procedural detail, and where older claims conflict with current code.
+- For in-repo targets, check git visibility (`git check-ignore -q .agents/skills/<skill-slug>/SKILL.md`). If gitignored, flag it to the user so they can decide between local-only skills or un-ignoring `.agents/skills/`.
+- Completion criterion: exact `<skill-slug>/SKILL.md` target, gitignore status, and existing companion/legacy skill coverage confirmed.
 
 ### 2. Verify Facts Against Disk
-Inspect current repository files, config, scripts, and recent git history for every candidate fact.
-- Verify every file path, directory name, route, env var, symbol, and shell command directly on disk.
+Inspect current repository files, config, scripts, and recent git history for every candidate step, snippet, and rule.
+- Verify every file path, directory name, route, env var, symbol, code snippet, and shell command directly on disk.
 - Discard anything inferred purely from conversation memory that cannot be confirmed in the current tree.
-- Completion criterion: every path, command, and invariant to be written has been checked against current files.
+- Completion criterion: every path, snippet, command, and invariant to be written has been checked against current files.
 
-### 3. Write, Replace, and Prune
-- **New skill:** start from [project-skill-template.md](./references/project-skill-template.md).
+### 3. Write Procedural Playbook, Replace, and Prune
+- **New topic skill (default):** start from [workflow-skill-template.md](./references/workflow-skill-template.md) with concrete steps, minimal **Wrong vs Right** code snippets from real code, real pitfalls, and a verification command.
+- **New cross-cutting repo baseline (optional):** start from [project-skill-template.md](./references/project-skill-template.md); delegate deep recurring workflows to topic skills instead of bloating the baseline.
 - **Existing skill:** audit every existing section against current code first. Replace outdated wording and delete obsolete rules before adding new ones.
-- **Continuity & cross-check:** when companion or legacy skills exist for the repo, do not duplicate their accurate specialist rules verbatim. Focus on missing gaps, sharper repo-wide invariants, and deeper verified details, then list them under `## Related Skills` (backticked names for global skills, relative links for in-repo siblings) with the precedence rule: agents may continue using existing skills and cross-check here, and when an older skill conflicts with current code on disk, this verified `SKILL.md` wins.
+- **Continuity & cross-check:** when companion or legacy skills exist for the repo, do not duplicate their accurate specialist rules verbatim. Fill missing gaps and deeper verified details, then list them under `## Related Skills` (backticked names for global skills, relative links for in-repo siblings) with the precedence rule: agents may continue using existing skills and cross-check here, and when an older skill conflicts with current code on disk, this verified `SKILL.md` wins.
 - **Frontmatter rules:**
-  - `name` matches `<project-slug>`.
+  - `name` matches `<skill-slug>` (parent directory name).
   - `description` starts with `Use when`, states triggering context only (never summarizes workflow), ends with a period, and stays **<= 60 characters** so Hermes Agent does not clip or reject it.
-- **Size discipline:** keep `SKILL.md` <= 200 lines. Move bulky specs, schema tables, or deep debugging guides into `references/<topic>.md` and link them with relative paths (`./references/<topic>.md`).
-- Completion criterion: `SKILL.md` contains only current, verified, durable project truth.
+- **Size discipline:** keep `SKILL.md` <= 200 lines. Move bulky specs, schema tables, or deep guides into `references/<topic>.md` and link them with relative paths (`./references/<topic>.md`).
+- Completion criterion: `SKILL.md` is an actionable, verified playbook containing only current, durable truth.
 
 ### 4. Validate
 Run the bundled validator [validate.py](./scripts/validate.py) through Python explicitly (never rely on executable bits):
 
 ```bash
-python3 <path-to-project-memory>/scripts/validate.py --strict-hermes .agents/skills/<project-slug>/SKILL.md
+python3 <path-to-project-memory>/scripts/validate.py --strict-hermes <path-to-skill>/SKILL.md
 ```
 
 Fix every reported error and warning until exit code is `0`.
@@ -81,9 +94,9 @@ Fix every reported error and warning until exit code is `0`.
 
 ### 5. Emit Status Banner and Present Diff
 Start the memory update report with the exact status line matching what happened:
-- Created new skill: `Skill '<project-slug>' created! (<path>)`
-- Updated or pruned existing skill: `Self-improvement review: Skill '<project-slug>' patched (<path>)`
-- Audited against disk with no changes needed: `Self-improvement review: Skill '<project-slug>' up to date (<path>)`
+- Created new skill: `Skill '<skill-slug>' created! (<path>)`
+- Updated or pruned existing skill: `Self-improvement review: Skill '<skill-slug>' patched (<path>)`
+- Audited against disk with no changes needed: `Self-improvement review: Skill '<skill-slug>' up to date (<path>)`
 
 Follow the banner with `git diff` and a brief **Added / Updated / Pruned** summary. When the skill is untracked or gitignored (`git diff` is empty), show the exact changed or created lines directly and state its gitignored/untracked status.
 - Do NOT auto-commit or push unless the user explicitly asks.
@@ -92,17 +105,18 @@ Follow the banner with `git diff` and a brief **Added / Updated / Pruned** summa
 
 ## Anti-Drift Invariants
 
+- **Procedural, not passive notes:** a topic skill must teach how to execute or avoid breaking a workflow (steps, wrong-vs-right patterns, pitfalls, verification)—never a passive directory listing or meeting note.
 - **No machine-local paths:** never write user home directories, OS drive letters, or WSL UNC paths; use repo-relative paths only.
-- **No silent duplication:** one rule lives in one place; do not copy `AGENTS.md` rules verbatim into `SKILL.md` or vice versa.
+- **No silent duplication:** one rule lives in one place; do not copy `AGENTS.md` or companion skill rules verbatim into `SKILL.md`.
 - **No ephemeral status prose:** state what the codebase IS today, not historical sprint progress.
 - **No transient breakages or commit hashes:** report fresh regressions or compile errors in your reply; only record durable structural traps (and prune known baseline issues once fixed).
-- **No unverified edits:** if a command or file path was not checked in the repo, leave it out.
+- **No unverified edits:** if a command, snippet, or file path was not checked in the repo, leave it out.
 
 ## Verification
 
-- [ ] Target lives at `.agents/skills/<project-slug>/SKILL.md` (no `-v2`/`-v3` siblings)
+- [ ] Target uses folder format `<skill-slug>/SKILL.md` (specific workflow slug or optional repo baseline; never flat `.md`, never `-v2`/`-v3`)
+- [ ] Content is actionable/procedural (not a passive note), with every path, snippet, and command verified on disk
 - [ ] `description` starts with `Use when`, ends with `.`, and is <= 60 characters
-- [ ] Every referenced file path, command, and relative link exists in the repo
 - [ ] `validate.py --strict-hermes` exits `0`
 - [ ] Companion/legacy skills (if any) cross-referenced in `## Related Skills` with precedence rule instead of duplicated
 - [ ] Exact status banner (`created!`, `patched`, or `up to date`) plus diff and Added/Updated/Pruned summary presented to the user

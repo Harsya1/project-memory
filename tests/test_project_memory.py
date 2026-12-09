@@ -237,6 +237,29 @@ class TestValidator(unittest.TestCase):
             self.assertEqual(bad.returncode, 1)
             self.assertIn("../missing-skill/SKILL.md", bad.stderr)
 
+    def test_rejects_flat_markdown_skill_filename(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            skills_root = Path(tmp) / ".agents" / "skills"
+            skills_root.mkdir(parents=True)
+            flat_file = skills_root / "api-be-fe-integration.md"
+            flat_file.write_text(
+                "---\nname: api-be-fe-integration\ndescription: Use when wiring FE to BE APIs.\n---\n# Playbook\n",
+                encoding="utf-8",
+            )
+            res = run_validator("--strict-hermes", str(flat_file))
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("must be named 'SKILL.md'", res.stderr)
+
+            proper_dir = skills_root / "api-be-fe-integration"
+            proper_dir.mkdir()
+            proper_file = proper_dir / "SKILL.md"
+            proper_file.write_text(
+                "---\nname: api-be-fe-integration\ndescription: Use when wiring FE to BE APIs.\n---\n# Playbook\n",
+                encoding="utf-8",
+            )
+            ok = run_validator("--strict-hermes", str(proper_file))
+            self.assertEqual(ok.returncode, 0, msg=ok.stderr)
+
 
 class TestInstaller(unittest.TestCase):
     def test_dry_run_makes_no_changes(self) -> None:

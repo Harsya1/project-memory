@@ -159,6 +159,10 @@ def validate_skill(path: Path, strict_hermes: bool = False) -> tuple[list[str], 
     skill_file = path / "SKILL.md" if path.is_dir() else path
     if not skill_file.is_file():
         return [f"File not found: {skill_file}"], warnings
+    if skill_file.name != "SKILL.md":
+        errors.append(
+            f"Skill entry file must be named 'SKILL.md' inside '<skill-slug>/SKILL.md', got {skill_file.name!r}."
+        )
 
     try:
         content = skill_file.read_text(encoding="utf-8")
