@@ -7,6 +7,7 @@ Install `project-memory` once globally so any coding agent—**Antigravity / Gem
 ## Why
 
 - **Single source of truth:** Project invariants, code maps, verification commands, and pitfalls live inside the target repo and travel with git branches.
+- **Coexistence & cross-check:** Builds continuously on existing project/domain skills without forcing removal—filling missing repo-wide detail and setting clear precedence when older skills conflict with disk.
 - **Anti-drift by default:** Updates replace stale rules and prune obsolete items instead of appending session logs or creating `-v2` / `-v3` copies.
 - **Zero dependencies:** Pure Markdown + a Python 3 stdlib validator + a minimal symlink installer.
 
@@ -50,6 +51,16 @@ Skills are passive until invoked. Add this short rule to a target repo's `AGENTS
 ```markdown
 ## Project Memory
 After completing a milestone, architecture change, or repeated correction, use the `project-memory` skill to create, update, or prune `.agents/skills/<project-slug>/SKILL.md` and show `git diff` for review.
+```
+
+## Status Output
+
+Every harness using `project-memory` reports a consistent status line before its diff and summary:
+
+```text
+Skill '<project-slug>' created! (.agents/skills/<project-slug>/SKILL.md)
+Self-improvement review: Skill '<project-slug>' patched (.agents/skills/<project-slug>/SKILL.md)
+Self-improvement review: Skill '<project-slug>' up to date (.agents/skills/<project-slug>/SKILL.md)
 ```
 
 ## Validation & Tests

@@ -204,6 +204,39 @@ class TestValidator(unittest.TestCase):
             self.assertNotIn("14A1C5", res.stderr)
             self.assertNotIn("default", res.stderr)
 
+    def test_accepts_in_repo_sibling_related_skill_link_and_backticked_global_name(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            skills_root = Path(tmp) / ".agents" / "skills"
+            sibling = skills_root / "domain-guide"
+            main_skill = skills_root / "my-app"
+            sibling.mkdir(parents=True)
+            main_skill.mkdir(parents=True)
+            (sibling / "SKILL.md").write_text(
+                "---\nname: domain-guide\ndescription: Use when styling domain UI.\n---\n# Guide\n",
+                encoding="utf-8",
+            )
+            f = main_skill / "SKILL.md"
+            f.write_text(
+                "---\nname: my-app\ndescription: Use when working on my-app.\n---\n"
+                "## Related Skills\n"
+                "- `legacy-global-skill` — older global skill.\n"
+                "- [domain-guide](../domain-guide/SKILL.md) — UI rules.\n",
+                encoding="utf-8",
+            )
+            res = run_validator("--strict-hermes", str(f))
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            self.assertEqual(res.stderr.strip(), "")
+
+            f.write_text(
+                "---\nname: my-app\ndescription: Use when working on my-app.\n---\n"
+                "## Related Skills\n"
+                "- [missing](../missing-skill/SKILL.md) — broken.\n",
+                encoding="utf-8",
+            )
+            bad = run_validator("--strict-hermes", str(f))
+            self.assertEqual(bad.returncode, 1)
+            self.assertIn("../missing-skill/SKILL.md", bad.stderr)
+
 
 class TestInstaller(unittest.TestCase):
     def test_dry_run_makes_no_changes(self) -> None:
