@@ -53,8 +53,8 @@ Invoke directly as `/project-memory <subcommand>` in Antigravity, Claude Code, H
 | `/project-memory init` | Read README, architecture docs, PRDs, per-feature technical specs, manifests, and goals to create `.agents/skills/<repo-slug>/SKILL.md` as the initial build reference and propose 1–3 candidate topic skills. |
 | `/project-memory save [topic]` *(default)* | Extract or patch a procedural workflow skill at `.agents/skills/<topic-slug>/SKILL.md` (or `~/.agents/skills/<topic-slug>/SKILL.md` on explicit global request). |
 | `/project-memory audit [skill]` | Verify all `.agents/skills/*/SKILL.md` (or a named skill) against disk, fix drift, and prune fixed pitfalls. |
-| `/project-memory status` | Read-only inventory, line counts, strict validation, `.claude/skills` symlinks, `AGENTS.md` trigger, and `.gitignore` check (`scripts/pm.py status`). |
-| `/project-memory wire` | Safely create relative `.claude/skills/<slug>` symlinks and append the `AGENTS.md` trigger snippet (`scripts/pm.py wire`). |
+| `/project-memory status` | Read-only inventory, line counts, strict validation, `.claude/skills` symlinks, Hermes project trust, `AGENTS.md` trigger, and `.gitignore` check (`scripts/pm.py status`). |
+| `/project-memory wire` | Safely create relative `.claude/skills/<slug>` symlinks, append the `AGENTS.md` trigger snippet, and advise on `hermes skills trust` (`--trust-hermes` to run it). |
 
 ## Topic Skills vs Repo Baseline
 
@@ -75,12 +75,25 @@ After solving a non-trivial workflow, integration, or repeated correction, use t
 
 ## Status Output
 
-Every harness using `project-memory` reports a consistent status line before its diff and summary:
+Every harness using `project-memory` reports a consistent, non-colliding status line before its diff and summary:
 
 ```text
-Skill '<skill-slug>' created! (.agents/skills/<skill-slug>/SKILL.md)
-Self-improvement review: Skill '<skill-slug>' patched (.agents/skills/<skill-slug>/SKILL.md)
-Self-improvement review: Skill '<skill-slug>' up to date (.agents/skills/<skill-slug>/SKILL.md)
+project-memory: Skill '<skill-slug>' created! (.agents/skills/<skill-slug>/SKILL.md)
+project-memory: Skill '<skill-slug>' patched (.agents/skills/<skill-slug>/SKILL.md)
+project-memory: Skill '<skill-slug>' up to date (.agents/skills/<skill-slug>/SKILL.md)
+```
+
+## Safety & Write-Protection (Hermes)
+
+- **Repo-local project skills (`.agents/skills/`):** Never auto-mutated by Hermes's global background curator. To allow Hermes to load project-local skills in a repo, explicitly trust the project once with `hermes skills trust <repo>` (or run `python3 skills/project-memory/scripts/pm.py wire <repo> --trust-hermes`).
+- **Global meta-skill symlink (`~/.hermes/skills/project-memory`):** Global user skills are agent-writable by default in Hermes. To prevent background reviews from mutating `project-memory` itself, set `skills.write_approval: true` in `~/.hermes/config.yaml` and review staged edits via `/skills pending` and `/skills diff`.
+
+## Distribution
+
+Because `project-memory` follows `agentskills.io` and Hermes HARDLINE metadata, releases can be published directly from a tagged `main` commit:
+
+```bash
+hermes skills publish skills/project-memory --to github --repo Harsya1/project-memory
 ```
 
 ## Validation & Tests

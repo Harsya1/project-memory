@@ -7,7 +7,11 @@ on:
 
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -17,5 +21,12 @@ jobs:
         run: python3 skills/project-memory/scripts/validate.py --strict-hermes skills/project-memory/SKILL.md
       - name: Run unit tests
         run: python3 -m unittest discover -s tests -v
-      - name: Check install.sh syntax
-        run: bash -n install.sh
+      - name: Check install.sh syntax and dry-run
+        run: |
+          bash -n install.sh
+          bash install.sh --dry-run
+      - name: ShellCheck install.sh
+        if: runner.os == 'Linux'
+        run: shellcheck install.sh
+      - name: Smoke-test pm.py status
+        run: python3 skills/project-memory/scripts/pm.py status .

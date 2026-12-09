@@ -37,6 +37,8 @@ Do **not** blindly generate dozens of thin skill files during `init`.
 
 ## 5. Validate, Check Wiring, and Report
 
-1. Run `python3 <path-to-project-memory>/scripts/validate.py --strict-hermes .agents/skills/<repo-slug>/SKILL.md` until exit `0`.
-2. Run `python3 <path-to-project-memory>/scripts/pm.py status` to report gitignore visibility, `.claude/skills/` symlink status, and `AGENTS.md` trigger status (suggest `/project-memory wire` if unwired).
-3. Emit `Skill '<repo-slug>' created! (.agents/skills/<repo-slug>/SKILL.md)` (or `Self-improvement review: Skill '<repo-slug>' patched (...)` if refreshing an existing baseline), followed by the diff/summary and candidate topic skills. Never auto-commit.
+Resolve `<skill-dir>` as the directory containing `project-memory`'s `SKILL.md` (in Hermes: `${HERMES_SKILL_DIR}`).
+
+1. Run `python3 <skill-dir>/scripts/validate.py --strict-hermes .agents/skills/<repo-slug>/SKILL.md` until exit `0`.
+2. Run `python3 <skill-dir>/scripts/pm.py status` to report gitignore visibility, `.claude/skills/` symlink status, Hermes project trust, and `AGENTS.md` trigger status (suggest `/project-memory wire` if unwired).
+3. Emit `project-memory: Skill '<repo-slug>' created! (.agents/skills/<repo-slug>/SKILL.md)` (or `project-memory: Skill '<repo-slug>' patched (...)` if refreshing an existing baseline), followed by the diff/summary and candidate topic skills. Never auto-commit.

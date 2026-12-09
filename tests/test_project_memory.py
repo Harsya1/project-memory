@@ -22,11 +22,15 @@ def run_validator(*args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def run_pm(*args: str) -> subprocess.CompletedProcess[str]:
+def run_pm(*args: str, home: Path | None = None) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    if home is not None:
+        env["HOME"] = str(home)
     return subprocess.run(
         [sys.executable, str(PM_CLI), *args],
         capture_output=True,
         text=True,
+        env=env,
         check=False,
     )
 
@@ -270,6 +274,66 @@ class TestValidator(unittest.TestCase):
             ok = run_validator("--strict-hermes", str(proper_file))
             self.assertEqual(ok.returncode, 0, msg=ok.stderr)
 
+    def test_rejects_stripped_placeholders_without_false_positives(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            skill_dir = Path(tmp) / "placeholder-check"
+            skill_dir.mkdir()
+            f = skill_dir / "SKILL.md"
+            # Valid constructs must NOT trigger false positives
+            f.write_text(
+                "---\n"
+                "name: placeholder-check\n"
+                "description: Use when testing placeholders.\n"
+                "author: Harsya1 (github.com/Harsya1)\n"
+                "metadata:\n"
+                "  hermes:\n"
+                "    category: software-development\n"
+                "    tags: [skills, memory]\n"
+                "---\n\n"
+                "Docs: https://example.com/a/b, block `//` redirects, CommonMark `` `code` ``.\n"
+                "```ts\n// comment inside fence\nconst x = '';\n```\n",
+                encoding="utf-8",
+            )
+            ok = run_validator("--strict-hermes", str(f))
+            self.assertEqual(ok.returncode, 0, msg=ok.stderr)
+            self.assertEqual(ok.stderr.strip(), "")
+
+            # Stripped placeholders MUST fail
+            f.write_text(
+                "---\nname: placeholder-check\ndescription: Use when testing placeholders.\n---\n"
+                "Target: .agents/skills//SKILL.md\n"
+                "Run `` command.\n"
+                "Banner: project-memory: Skill '' created!\n",
+                encoding="utf-8",
+            )
+            bad = run_validator("--strict-hermes", str(f))
+            self.assertEqual(bad.returncode, 1)
+            self.assertIn("empty path segment '//'", bad.stderr)
+            self.assertIn("empty inline backticks", bad.stderr)
+            self.assertIn("empty Skill '' banner", bad.stderr)
+
+    def test_warns_on_oversized_body_incident_log_and_references_sprawl(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            skill_dir = Path(tmp) / "advisory-check"
+            refs_dir = skill_dir / "references"
+            refs_dir.mkdir(parents=True)
+            for idx in range(61):
+                (refs_dir / f"r{idx}.md").write_text("# Ref\n", encoding="utf-8")
+            f = skill_dir / "SKILL.md"
+            filler = ("x" * 200 + "\n") * 125  # 25,125 chars (> 24,000)
+            f.write_text(
+                "---\nname: advisory-check\ndescription: Use when testing advisories.\n---\n"
+                "Colors #000000 and #14A1C5 are safe.\n"
+                "Fixed PR #1, PR #2, issue #3, #4, and #5.\n"
+                f"{filler}",
+                encoding="utf-8",
+            )
+            res = run_validator("--strict-hermes", str(f))
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            self.assertIn("oversized-body", res.stderr)
+            self.assertIn("references-sprawl", res.stderr)
+            self.assertIn("incident-log-shape", res.stderr)
+
 
 class TestInstaller(unittest.TestCase):
     def test_dry_run_makes_no_changes(self) -> None:
@@ -413,6 +477,43 @@ class TestPmCli(unittest.TestCase):
             res = run_pm("wire", str(repo), "--skip-agents-md")
             self.assertEqual(res.returncode, 1)
             self.assertIn("refusing to overwrite", res.stderr)
+
+    def test_status_and_wire_detect_hermes_trust_and_require_opt_in(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            repo = root / "my-repo"
+            (home / ".hermes").mkdir(parents=True)
+            (repo / ".agents" / "skills" / "demo-flow").mkdir(parents=True)
+            (repo / ".agents" / "skills" / "demo-flow" / "SKILL.md").write_text(
+                "---\nname: demo-flow\ndescription: Use when running demo flow.\n---\n# Demo\n",
+                encoding="utf-8",
+            )
+            cfg = home / ".hermes" / "config.yaml"
+            cfg.write_text("skills:\n  trusted_project_dirs:\n    - /some/other/repo\n", encoding="utf-8")
+
+            st_missing = run_pm("status", str(repo), home=home)
+            self.assertEqual(st_missing.returncode, 0, msg=st_missing.stderr)
+            self.assertIn("Hermes trust: missing", st_missing.stdout)
+
+            # Default wire advises without mutating trust; --trust-hermes --dry-run previews command
+            wire_adv = run_pm("wire", str(repo), "--dry-run", home=home)
+            self.assertEqual(wire_adv.returncode, 0, msg=wire_adv.stderr)
+            self.assertIn("hermes skills trust", wire_adv.stdout)
+            self.assertIn("--trust-hermes", wire_adv.stdout)
+
+            wire_opt = run_pm("wire", str(repo), "--dry-run", "--trust-hermes", home=home)
+            self.assertEqual(wire_opt.returncode, 0, msg=wire_opt.stderr)
+            self.assertIn(f"[dry-run] hermes skills trust {repo.resolve()}", wire_opt.stdout)
+
+            # Once listed in trusted_project_dirs, status reports trusted
+            cfg.write_text(
+                f"skills:\n  trusted_project_dirs:\n    - {repo.resolve()}\n",
+                encoding="utf-8",
+            )
+            st_ok = run_pm("status", str(repo), home=home)
+            self.assertEqual(st_ok.returncode, 0, msg=st_ok.stderr)
+            self.assertIn("Hermes trust: trusted", st_ok.stdout)
 
 
 if __name__ == "__main__":

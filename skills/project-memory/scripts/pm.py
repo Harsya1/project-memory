@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -75,6 +77,68 @@ def agents_md_has_trigger(repo: Path) -> bool:
     return "project-memory" in agents_md.read_text(encoding="utf-8", errors="replace")
 
 
+def parse_hermes_trusted_dirs(config_text: str) -> list[Path]:
+    """Extract skills.trusted_project_dirs entries from Hermes config.yaml using stdlib only."""
+    paths: list[Path] = []
+    lines = config_text.splitlines()
+    i = 0
+    while i < len(lines):
+        m = re.match(r"^(\s*)trusted_project_dirs\s*:(.*)$", lines[i])
+        if not m:
+            i += 1
+            continue
+        base_indent = len(m.group(1))
+        rest = re.sub(r"\s+#.*$", "", m.group(2)).strip()
+        if rest.startswith("[") and rest.endswith("]"):
+            inner = rest[1:-1].strip()
+            if inner:
+                for raw in inner.split(","):
+                    cleaned = raw.strip().strip("\"'")
+                    if cleaned:
+                        paths.append(Path(os.path.expanduser(cleaned)).resolve())
+            i += 1
+            continue
+        i += 1
+        while i < len(lines):
+            raw_line = lines[i]
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#"):
+                i += 1
+                continue
+            indent = len(raw_line) - len(raw_line.lstrip(" "))
+            if indent <= base_indent and not stripped.startswith("-"):
+                break
+            if indent < base_indent:
+                break
+            item_m = re.match(r"^\s*-\s*(.+)$", raw_line)
+            if item_m:
+                val = re.sub(r"\s+#.*$", "", item_m.group(1)).strip().strip("\"'")
+                if val:
+                    paths.append(Path(os.path.expanduser(val)).resolve())
+            else:
+                break
+            i += 1
+    return paths
+
+
+def hermes_trust_status(repo: Path) -> str:
+    home = Path.home()
+    hermes_dir = home / ".hermes"
+    hermes_bin = shutil.which("hermes")
+    if hermes_bin is None and not hermes_dir.is_dir():
+        return "n/a (hermes not installed)"
+    config_file = hermes_dir / "config.yaml"
+    if not config_file.is_file():
+        return f"unknown (config.yaml not found; run: hermes skills trust {repo})"
+    try:
+        trusted = parse_hermes_trusted_dirs(config_file.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return f"unknown (config.yaml unreadable; run: hermes skills trust {repo})"
+    if repo.resolve() in trusted:
+        return "trusted"
+    return f"missing (run: hermes skills trust {repo})"
+
+
 def cmd_status(repo: Path) -> int:
     skills, flat_md = discover_skills(repo)
     failed = False
@@ -82,6 +146,7 @@ def cmd_status(repo: Path) -> int:
     print(f"Repo: {repo}")
     print(f"Git visibility: {gitignore_status(repo)}")
     print(f"AGENTS.md trigger: {'present' if agents_md_has_trigger(repo) else 'missing'}")
+    print(f"Hermes trust: {hermes_trust_status(repo)}")
 
     for stray in flat_md:
         failed = True
@@ -113,7 +178,7 @@ def cmd_status(repo: Path) -> int:
     return 1 if failed else 0
 
 
-def cmd_wire(repo: Path, dry_run: bool, skip_claude: bool, skip_agents_md: bool) -> int:
+def cmd_wire(repo: Path, dry_run: bool, skip_claude: bool, skip_agents_md: bool, trust_hermes: bool) -> int:
     skills, _ = discover_skills(repo)
     status = 0
 
@@ -155,6 +220,31 @@ def cmd_wire(repo: Path, dry_run: bool, skip_claude: bool, skip_agents_md: bool)
                 agents_md.write_text(AGENTS_MD_SNIPPET, encoding="utf-8")
                 print("CREATED [AGENTS.md] with '## Project Memory' trigger")
 
+    ht = hermes_trust_status(repo)
+    if ht == "trusted":
+        if trust_hermes:
+            print("OK    [hermes] project already trusted")
+    elif ht.startswith("n/a"):
+        if trust_hermes:
+            print("ERROR [hermes] hermes CLI not installed", file=sys.stderr)
+            status = 1
+    elif trust_hermes:
+        if dry_run:
+            print(f"[dry-run] hermes skills trust {repo}")
+        elif shutil.which("hermes") is None:
+            print("ERROR [hermes] hermes CLI not found in PATH", file=sys.stderr)
+            status = 1
+        else:
+            res = subprocess.run(["hermes", "skills", "trust", str(repo)], capture_output=True, text=True, check=False)
+            if res.returncode == 0:
+                print(f"TRUSTED [hermes] {repo}")
+            else:
+                msg = (res.stderr or res.stdout).strip() or f"exit {res.returncode}"
+                print(f"ERROR [hermes] hermes skills trust failed: {msg}", file=sys.stderr)
+                status = 1
+    else:
+        print(f"NOTE  [hermes] project not trusted yet — run: hermes skills trust {repo} (or re-run wire with --trust-hermes)")
+
     gi = gitignore_status(repo)
     if gi.startswith("ignored"):
         print("NOTE  .agents/skills is gitignored; skills remain local-only unless un-ignored in .gitignore.")
@@ -174,6 +264,7 @@ def main(argv: list[str] | None = None) -> int:
     p_wire.add_argument("--dry-run", action="store_true", help="Preview changes without modifying disk.")
     p_wire.add_argument("--skip-claude", action="store_true", help="Skip creating .claude/skills symlinks.")
     p_wire.add_argument("--skip-agents-md", action="store_true", help="Skip creating/updating AGENTS.md.")
+    p_wire.add_argument("--trust-hermes", action="store_true", help="Explicitly run 'hermes skills trust <repo>'.")
 
     args = parser.parse_args(argv)
     repo = Path(args.repo).resolve()
@@ -183,7 +274,13 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "status":
         return cmd_status(repo)
-    return cmd_wire(repo, dry_run=args.dry_run, skip_claude=args.skip_claude, skip_agents_md=args.skip_agents_md)
+    return cmd_wire(
+        repo,
+        dry_run=args.dry_run,
+        skip_claude=args.skip_claude,
+        skip_agents_md=args.skip_agents_md,
+        trust_hermes=args.trust_hermes,
+    )
 
 
 if __name__ == "__main__":

@@ -1,10 +1,15 @@
 ---
 name: project-memory
 description: Use when creating or updating workflow or project SKILL.md.
-version: 1.0.2
+version: 1.0.3
+author: Harsya1 (github.com/Harsya1)
 argument-hint: "[init|save|audit|status|wire] [target]"
 license: MIT
 platforms: [linux, macos, windows]
+metadata:
+  hermes:
+    category: software-development
+    tags: [skills, memory, meta, agentskills]
 ---
 
 # Project Memory
@@ -14,15 +19,15 @@ Skills are executable playbooks distilled from real tasks, not passive Obsidian-
 
 ## Commands
 
-Invoke as `/project-memory <subcommand>` (or `$project-memory` in Codex, or natural language):
+Invoke as `/project-memory <subcommand>` (or `$project-memory` in Codex, or natural language). Resolve `<skill-dir>` as the directory containing this `SKILL.md` (in Hermes: `${HERMES_SKILL_DIR}`).
 
 | Command | Action |
 | :--- | :--- |
 | `/project-memory init` | Read [init-playbook.md](./references/init-playbook.md). Scan README, architecture docs, PRDs, per-feature technical specs, manifests, and goals to create/refresh `.agents/skills/<repo-slug>/SKILL.md` as the verified build reference and propose 1–3 candidate topic skills. |
 | `/project-memory save [topic]` *(default)* | Extract or patch a procedural workflow skill at `.agents/skills/<topic-slug>/SKILL.md` (or `~/.agents/skills/<topic-slug>/SKILL.md` only on explicit global request). |
 | `/project-memory audit [skill]` | Verify all `.agents/skills/*/SKILL.md` (or named skill) against disk, fix drift, prune fixed pitfalls, validate, and emit `patched` or `up to date`. |
-| `/project-memory status` | Run `python3 <path-to-project-memory>/scripts/pm.py status` ([pm.py](./scripts/pm.py)): read-only inventory of skills, line counts, strict validation, Claude symlinks, `AGENTS.md` trigger, and gitignore status. |
-| `/project-memory wire` | Run `python3 <path-to-project-memory>/scripts/pm.py wire --dry-run` (then apply on confirmation) to safely link `.claude/skills/<slug>` and add the `AGENTS.md` trigger snippet. |
+| `/project-memory status` | Run `python3 <skill-dir>/scripts/pm.py status` ([pm.py](./scripts/pm.py)): read-only inventory of skills, line counts, strict validation, Claude symlinks, Hermes trust, `AGENTS.md` trigger, and gitignore status. |
+| `/project-memory wire` | Run `python3 <skill-dir>/scripts/pm.py wire --dry-run` (then apply on confirmation) to safely link `.claude/skills/<slug>`, add the `AGENTS.md` trigger snippet, and advise on `hermes skills trust` (`--trust-hermes` to execute). |
 
 If invoked without a subcommand, route to `save` (or `init` when the user asks to bootstrap a project from its docs).
 
@@ -101,7 +106,7 @@ Inspect current repository files, config, scripts, and recent git history for ev
 Run the bundled validator [validate.py](./scripts/validate.py) through Python explicitly (never rely on executable bits):
 
 ```bash
-python3 <path-to-project-memory>/scripts/validate.py --strict-hermes <path-to-skill>/SKILL.md
+python3 <skill-dir>/scripts/validate.py --strict-hermes <path-to-skill>/SKILL.md
 ```
 
 Fix every reported error and warning until exit code is `0`.
@@ -109,9 +114,9 @@ Fix every reported error and warning until exit code is `0`.
 
 ### 5. Emit Status Banner and Present Diff
 Start the memory update report with the exact status line matching what happened:
-- Created new skill: `Skill '<skill-slug>' created! (<path>)`
-- Updated or pruned existing skill: `Self-improvement review: Skill '<skill-slug>' patched (<path>)`
-- Audited against disk with no changes needed: `Self-improvement review: Skill '<skill-slug>' up to date (<path>)`
+- Created new skill: `project-memory: Skill '<skill-slug>' created! (<path>)`
+- Updated or pruned existing skill: `project-memory: Skill '<skill-slug>' patched (<path>)`
+- Audited against disk with no changes needed: `project-memory: Skill '<skill-slug>' up to date (<path>)`
 
 Follow the banner with `git diff` and a brief **Added / Updated / Pruned** summary. When the skill is untracked or gitignored (`git diff` is empty), show the exact changed or created lines directly and state its gitignored/untracked status.
 - Do NOT auto-commit or push unless the user explicitly asks.
@@ -134,4 +139,4 @@ Follow the banner with `git diff` and a brief **Added / Updated / Pruned** summa
 - [ ] `description` starts with `Use when`, ends with `.`, and is <= 60 characters
 - [ ] `validate.py --strict-hermes` exits `0`
 - [ ] Companion/legacy skills (if any) cross-referenced in `## Related Skills` with precedence rule instead of duplicated
-- [ ] Exact status banner (`created!`, `patched`, or `up to date`) plus diff and Added/Updated/Pruned summary presented to the user
+- [ ] Exact `project-memory:` status banner (`created!`, `patched`, or `up to date`) plus diff and Added/Updated/Pruned summary presented to the user
