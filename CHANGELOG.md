@@ -4,6 +4,14 @@ All notable changes to `project-memory` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [1.1.1] - 2026-12-09
+
+### Added
+- First-class OpenCode `/` slash command support via `skills/project-memory/assets/opencode-command.md` (`$ARGUMENTS` forwarder with zero duplicated instructions).
+- `opencode` target in `install.py` (respecting `OPENCODE_CONFIG_DIR` or `~/.config/opencode/`) installing both `skills/project-memory` and `commands/project-memory.md`, plus safe uninstall preserving customized command files.
+- Single-file cross-OS link helpers (`create_file_link_or_copy`, `file_matches_source`) in `skills/project-memory/scripts/_links.py`.
+- OpenCode skill and slash-command health checks in `pm.py doctor`, plus WSL-to-Windows OpenCode setup instructions in `README.md`.
+
 ## [1.1.0] - 2026-12-09
 
 ### Added

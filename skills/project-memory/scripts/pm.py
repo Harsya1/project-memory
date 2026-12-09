@@ -19,12 +19,15 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from _links import (  # noqa: E402
     create_dir_link,
+    file_matches_source,
     is_dangling_link,
     is_link_or_junction,
     link_matches_target,
     read_link_target,
 )
 from validate import parse_frontmatter, validate_skill  # noqa: E402
+
+OPENCODE_CMD_SRC = SKILL_DIR / "assets" / "opencode-command.md"
 
 AGENTS_MD_SNIPPET = (
     "## Project Memory\n\n"
@@ -319,6 +322,13 @@ def cmd_wire(repo: Path, dry_run: bool, skip_claude: bool, skip_agents_md: bool,
     return status
 
 
+def opencode_config_dir(home: Path) -> Path:
+    override = os.environ.get("OPENCODE_CONFIG_DIR", "").strip()
+    if override:
+        return Path(os.path.expanduser(override))
+    return home / ".config" / "opencode"
+
+
 def cmd_doctor(repo: Path | None) -> int:
     fails = 0
     warns = 0
@@ -367,10 +377,12 @@ def cmd_doctor(repo: Path | None) -> int:
 
     print("\n=== Global Harness Links ===")
     home = Path.home()
+    oc_dir = opencode_config_dir(home)
     harness_paths = [
         ("antigravity", home / ".gemini" / "config" / "skills" / SKILL_NAME),
         ("claude", home / ".claude" / "skills" / SKILL_NAME),
         ("hermes", home / ".hermes" / "skills" / SKILL_NAME),
+        ("opencode", oc_dir / "skills" / SKILL_NAME),
         ("agents", home / ".agents" / "skills" / SKILL_NAME),
     ]
     installed_any = False
@@ -405,6 +417,30 @@ def cmd_doctor(repo: Path | None) -> int:
             report(
                 "WARN",
                 "Hermes skills.write_approval is not enabled (set skills.write_approval: true in ~/.hermes/config.yaml to guard global skills)",
+            )
+
+    oc_cmd = oc_dir / "commands" / f"{SKILL_NAME}.md"
+    oc_present = (
+        bool(os.environ.get("OPENCODE_CONFIG_DIR", "").strip())
+        or oc_dir.is_dir()
+        or oc_cmd.is_symlink()
+        or oc_cmd.exists()
+        or shutil.which("opencode") is not None
+    )
+    if oc_present and OPENCODE_CMD_SRC.is_file():
+        if is_dangling_link(oc_cmd):
+            report("FAIL", f"[opencode] dangling slash command link: {oc_cmd} -> {read_link_target(oc_cmd)}")
+        elif file_matches_source(oc_cmd, OPENCODE_CMD_SRC):
+            report("PASS", f"[opencode] slash command installed: {oc_cmd}")
+        elif oc_cmd.is_file():
+            report(
+                "WARN",
+                f"[opencode] slash command differs from bundled asset (stale or customized): {oc_cmd}",
+            )
+        else:
+            report(
+                "WARN",
+                f"[opencode] slash command missing at {oc_cmd} (run: python3 install.py --target opencode)",
             )
 
     if repo is not None:
