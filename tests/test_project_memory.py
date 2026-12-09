@@ -1,0 +1,212 @@
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SKILL_DIR = REPO_ROOT / "skills" / "project-memory"
+SKILL_MD = SKILL_DIR / "SKILL.md"
+VALIDATOR = SKILL_DIR / "scripts" / "validate.py"
+INSTALLER = REPO_ROOT / "install.sh"
+
+
+def run_validator(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(VALIDATOR), *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def run_installer(home: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    env["HOME"] = str(home)
+    return subprocess.run(
+        ["bash", str(INSTALLER), *args],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+
+
+class TestValidator(unittest.TestCase):
+    def test_dogfood_project_memory_skill_strict(self) -> None:
+        res = run_validator("--strict-hermes", str(SKILL_MD))
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        self.assertEqual(res.stderr.strip(), "")
+        self.assertIn("OK", res.stdout)
+
+    def test_valid_block_scalar_and_directory_arg(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            skill_dir = Path(tmp) / "demo-skill"
+            (skill_dir / "references").mkdir(parents=True)
+            (skill_dir / "references" / "guide.md").write_text("# Guide\n", encoding="utf-8")
+            (skill_dir / "SKILL.md").write_text(
+                "---\n"
+                "name: demo-skill\n"
+                "description: >-\n"
+                "  Use when working on demo-skill.\n"
+                "---\n\n"
+                "# Demo\n\nSee [guide](./references/guide.md).\n",
+                encoding="utf-8",
+            )
+            res = run_validator("--strict-hermes", str(skill_dir))
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            self.assertEqual(res.stderr.strip(), "")
+
+    def test_rejects_leading_whitespace_before_frontmatter(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            skill_dir = Path(tmp) / "bad-start"
+            skill_dir.mkdir()
+            f = skill_dir / "SKILL.md"
+            f.write_text("\n---\nname: bad-start\ndescription: Use when testing.\n---\nBody\n", encoding="utf-8")
+            res = run_validator(str(f))
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("byte 0", res.stderr)
+
+    def test_rejects_name_mismatch_and_invalid_chars(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            skill_dir = Path(tmp) / "valid-dir"
+            skill_dir.mkdir()
+            f = skill_dir / "SKILL.md"
+            f.write_text("---\nname: Bad_Name\ndescription: Use when testing.\n---\nBody\n", encoding="utf-8")
+            res = run_validator(str(f))
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("Invalid 'name'", res.stderr)
+            self.assertIn("does not match parent directory", res.stderr)
+
+    def test_description_hermes_length_warning_and_strict_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            skill_dir = Path(tmp) / "long-desc"
+            skill_dir.mkdir()
+            f = skill_dir / "SKILL.md"
+            long_desc = "Use when working on a repository with a description slightly over sixty chars."
+            f.write_text(f"---\nname: long-desc\ndescription: {long_desc}\n---\nBody\n", encoding="utf-8")
+
+            warn_res = run_validator(str(f))
+            self.assertEqual(warn_res.returncode, 0)
+            self.assertIn("WARN", warn_res.stderr)
+
+            strict_res = run_validator("--strict-hermes", str(f))
+            self.assertEqual(strict_res.returncode, 1)
+            self.assertIn("ERROR", strict_res.stderr)
+
+    def test_rejects_description_over_1024_chars(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            skill_dir = Path(tmp) / "huge-desc"
+            skill_dir.mkdir()
+            f = skill_dir / "SKILL.md"
+            huge_desc = "Use when " + ("a" * 1020) + "."
+            f.write_text(f"---\nname: huge-desc\ndescription: {huge_desc}\n---\nBody\n", encoding="utf-8")
+            res = run_validator(str(f))
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("max 1024", res.stderr)
+
+    def test_rejects_machine_local_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            skill_dir = Path(tmp) / "local-path"
+            skill_dir.mkdir()
+            f = skill_dir / "SKILL.md"
+            f.write_text(
+                "---\nname: local-path\ndescription: Use when testing.\n---\n"
+                "Open /home/alice/secret or C:\\Users\\alice\\file.txt\n",
+                encoding="utf-8",
+            )
+            res = run_validator(str(f))
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("machine-local path", res.stderr)
+
+    def test_rejects_broken_relative_link_and_ignores_code_links(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            skill_dir = Path(tmp) / "link-check"
+            skill_dir.mkdir()
+            f = skill_dir / "SKILL.md"
+            f.write_text(
+                "---\nname: link-check\ndescription: Use when testing.\n---\n"
+                "Inline `[ignored](./does-not-exist.md)`.\n"
+                "Real [broken](./references/missing.md).\n",
+                encoding="utf-8",
+            )
+            res = run_validator(str(f))
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("./references/missing.md", res.stderr)
+            self.assertNotIn("does-not-exist.md", res.stderr)
+
+    def test_warns_when_body_exceeds_200_lines(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            skill_dir = Path(tmp) / "long-body"
+            skill_dir.mkdir()
+            f = skill_dir / "SKILL.md"
+            body = "\n".join(f"line {i}" for i in range(205))
+            f.write_text(f"---\nname: long-body\ndescription: Use when testing.\n---\n{body}\n", encoding="utf-8")
+            res = run_validator(str(f))
+            self.assertEqual(res.returncode, 0)
+            self.assertIn("WARN", res.stderr)
+            self.assertIn("205 lines", res.stderr)
+
+
+class TestInstaller(unittest.TestCase):
+    def test_dry_run_makes_no_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / ".gemini" / "config").mkdir(parents=True)
+            res = run_installer(home, "--dry-run")
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            self.assertIn("[dry-run]", res.stdout)
+            self.assertFalse((home / ".gemini" / "config" / "skills" / "project-memory").exists())
+            self.assertFalse((home / ".agents" / "skills" / "project-memory").exists())
+
+    def test_autodetect_install_idempotent_and_uninstall(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / ".gemini" / "config").mkdir(parents=True)
+            (home / ".hermes").mkdir(parents=True)
+
+            first = run_installer(home)
+            self.assertEqual(first.returncode, 0, msg=first.stderr)
+
+            agy_link = home / ".gemini" / "config" / "skills" / "project-memory"
+            hermes_link = home / ".hermes" / "skills" / "project-memory"
+            agents_link = home / ".agents" / "skills" / "project-memory"
+            claude_link = home / ".claude" / "skills" / "project-memory"
+
+            self.assertTrue(agy_link.is_symlink())
+            self.assertEqual(os.readlink(agy_link), str(SKILL_DIR))
+            self.assertTrue(hermes_link.is_symlink())
+            self.assertTrue(agents_link.is_symlink())
+            self.assertFalse(claude_link.exists())
+
+            second = run_installer(home)
+            self.assertEqual(second.returncode, 0, msg=second.stderr)
+            self.assertIn("already linked", second.stdout)
+
+            # Foreign symlink in .claude must remain untouched during uninstall
+            foreign = home / "other-skill"
+            foreign.mkdir()
+            claude_link.parent.mkdir(parents=True)
+            claude_link.symlink_to(foreign)
+
+            uninstalled = run_installer(home, "--uninstall")
+            self.assertEqual(uninstalled.returncode, 0, msg=uninstalled.stderr)
+            self.assertFalse(agy_link.exists())
+            self.assertFalse(hermes_link.exists())
+            self.assertFalse(agents_link.exists())
+            self.assertTrue(claude_link.is_symlink())
+            self.assertEqual(os.readlink(claude_link), str(foreign))
+
+    def test_refuses_to_overwrite_existing_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            existing = home / ".agents" / "skills" / "project-memory"
+            existing.mkdir(parents=True)
+            res = run_installer(home, "--target", "agents")
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("refusing to overwrite", res.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

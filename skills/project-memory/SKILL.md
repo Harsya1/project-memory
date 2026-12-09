@@ -1,0 +1,97 @@
+---
+name: project-memory
+description: Use when capturing or updating project memory in SKILL.md.
+license: MIT
+platforms: [linux, macos, windows]
+---
+
+# Project Memory
+
+Maintain a repository's shared project skill at `.agents/skills/<project-slug>/SKILL.md` (with optional `references/*.md`) as the single source of truth across all AI coding harnesses.
+Every claim written must match the current repository on disk; updates replace and prune stale rules instead of accumulating changelog sediment.
+
+## When to Use
+
+- Bootstrapping project memory after initial setup or several foundational tasks
+- Capturing recurring architectural invariants, domain rules, or non-obvious code boundaries
+- Recording verified build, test, typecheck, or runtime gotchas that caused real failures
+- Persisting repeated user corrections so future sessions and other harnesses do not repeat them
+- Pruning or updating an existing project skill after a refactor, migration, or milestone
+
+**Do NOT use for:**
+- One-off fixes or temporary workarounds that will not recur
+- Generic language, framework, or library knowledge the agent already knows
+- Unverified assumptions from chat history that were not checked against the repo
+- Chronological session diaries, task logs, or "Phase X DONE" progress snapshots
+
+## Canonical Layout & Cross-Harness Wiring
+
+```text
+<target-repo>/
+└── .agents/
+    └── skills/
+        └── <project-slug>/
+            ├── SKILL.md          # Required: concise current truth (target <= 200 lines)
+            └── references/       # Optional: deep specs, API matrices, or long guides
+```
+
+- **Naming:** `<project-slug>` must match frontmatter `name` (`a-z`, `0-9`, `-`, max 64 chars). Use one canonical skill per repo unless distinct sub-domains truly need separate skills.
+- **Native discovery:** Antigravity, Gemini CLI, Hermes Agent, Codex, Cursor, and OpenCode discover `.agents/skills/*/SKILL.md` directly.
+- **Claude Code bridge (optional, only if repo uses Claude Code):** expose the same skill via relative symlink instead of copying files:
+  ```bash
+  mkdir -p .claude/skills && ln -sfn ../../.agents/skills/<project-slug> .claude/skills/<project-slug>
+  ```
+- **Trigger reminder (optional):** add a 2-line section in the repo's `AGENTS.md` (and `CLAUDE.md` if present) instructing agents to run `project-memory` after major milestones or repeated corrections.
+
+## Procedure
+
+### 1. Survey Existing Memory
+Search `.agents/skills/`, `.claude/skills/`, and `AGENTS.md` in the target repo.
+- If a project skill already exists, extend and prune it in place. Never create versioned sibling copies (`-v2`, `-v3`).
+- Completion criterion: exact target path `<repo>/.agents/skills/<project-slug>/SKILL.md` identified.
+
+### 2. Verify Facts Against Disk
+Inspect current repository files, config, scripts, and recent git history for every candidate fact.
+- Verify every file path, directory name, route, env var, symbol, and shell command directly on disk.
+- Discard anything inferred purely from conversation memory that cannot be confirmed in the current tree.
+- Completion criterion: every path, command, and invariant to be written has been checked against current files.
+
+### 3. Write, Replace, and Prune
+- **New skill:** start from [project-skill-template.md](./references/project-skill-template.md).
+- **Existing skill:** audit every existing section against current code first. Replace outdated wording and delete obsolete rules before adding new ones.
+- **Frontmatter rules:**
+  - `name` matches `<project-slug>`.
+  - `description` starts with `Use when`, states triggering context only (never summarizes workflow), ends with a period, and stays **<= 60 characters** so Hermes Agent does not clip or reject it.
+- **Size discipline:** keep `SKILL.md` <= 200 lines. Move bulky specs, schema tables, or deep debugging guides into `references/<topic>.md` and link them with relative paths (`./references/<topic>.md`).
+- Completion criterion: `SKILL.md` contains only current, verified, durable project truth.
+
+### 4. Validate
+Run the bundled validator [validate.py](./scripts/validate.py) through Python explicitly (never rely on executable bits):
+
+```bash
+python3 <path-to-project-memory>/scripts/validate.py --strict-hermes .agents/skills/<project-slug>/SKILL.md
+```
+
+Fix every reported error and warning until exit code is `0`.
+- Completion criterion: validator exits `0` with zero errors.
+
+### 5. Present Diff for Human Review
+Show `git diff` (or list created files for a new skill) alongside a brief summary grouped into **Added**, **Updated**, and **Pruned**.
+- Do NOT auto-commit or push unless the user explicitly asks.
+- Note that most harnesses load skill indexes at session start, so a newly created skill appears in the next fresh session.
+- Completion criterion: user has a clear diff and summary to approve.
+
+## Anti-Drift Invariants
+
+- **No machine-local paths:** never write user home directories, OS drive letters, or WSL UNC paths; use repo-relative paths only.
+- **No silent duplication:** one rule lives in one place; do not copy `AGENTS.md` rules verbatim into `SKILL.md` or vice versa.
+- **No ephemeral status prose:** state what the codebase IS today, not historical sprint progress.
+- **No unverified edits:** if a command or file path was not checked in the repo, leave it out.
+
+## Verification
+
+- [ ] Target lives at `.agents/skills/<project-slug>/SKILL.md` (no `-v2`/`-v3` siblings)
+- [ ] `description` starts with `Use when`, ends with `.`, and is <= 60 characters
+- [ ] Every referenced file path, command, and relative link exists in the repo
+- [ ] `validate.py --strict-hermes` exits `0`
+- [ ] `git diff` and Added/Updated/Pruned summary presented to the user
