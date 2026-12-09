@@ -134,6 +134,7 @@ python3 -m unittest discover -s tests -v
 bash -n install.sh
 ```
 
-## License
+## Changelog & License
 
-[MIT](./LICENSE)
+- Release history: [CHANGELOG.md](./CHANGELOG.md)
+- License: [MIT](./LICENSE)
