@@ -27,7 +27,7 @@ Exact commands verified to run in this repository:
 
 ## Pitfalls
 
-Real failure modes encountered in this repo and their verified fixes. Remove an entry once the underlying issue is fixed permanently.
+Durable, recurring failure modes encountered in this repo and their verified fixes. Do not record transient broken commits or commit hashes (report those directly to the user); remove entries once fixed permanently.
 - **<Symptom or trap>:** <root cause and concrete fix>.
 
 ## References

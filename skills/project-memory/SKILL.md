@@ -22,6 +22,7 @@ Every claim written must match the current repository on disk; updates replace a
 - One-off fixes or temporary workarounds that will not recur
 - Generic language, framework, or library knowledge the agent already knows
 - Unverified assumptions from chat history that were not checked against the repo
+- Transient broken commits, unfixed regressions at HEAD, or commit hashes (report them directly to the user instead)
 - Chronological session diaries, task logs, or "Phase X DONE" progress snapshots
 
 ## Canonical Layout & Cross-Harness Wiring
@@ -48,7 +49,9 @@ Every claim written must match the current repository on disk; updates replace a
 ### 1. Survey Existing Memory
 Search `.agents/skills/`, `.claude/skills/`, and `AGENTS.md` in the target repo.
 - If a project skill already exists, extend and prune it in place. Never create versioned sibling copies (`-v2`, `-v3`).
-- Completion criterion: exact target path `<repo>/.agents/skills/<project-slug>/SKILL.md` identified.
+- Check git visibility (`git check-ignore -q .agents/skills/<project-slug>/SKILL.md`). If gitignored, flag it to the user so they can decide between local-only memory or un-ignoring `.agents/skills/`.
+- If a legacy global skill covers the same repo, remind the user to disable or archive it so harnesses do not load conflicting rules.
+- Completion criterion: exact target path `<repo>/.agents/skills/<project-slug>/SKILL.md`, gitignore status, and legacy overlap checked.
 
 ### 2. Verify Facts Against Disk
 Inspect current repository files, config, scripts, and recent git history for every candidate fact.
@@ -76,16 +79,17 @@ Fix every reported error and warning until exit code is `0`.
 - Completion criterion: validator exits `0` with zero errors.
 
 ### 5. Present Diff for Human Review
-Show `git diff` (or list created files for a new skill) alongside a brief summary grouped into **Added**, **Updated**, and **Pruned**.
+Show `git diff` alongside a brief summary grouped into **Added**, **Updated**, and **Pruned**. When the skill is untracked or gitignored (`git diff` is empty), show the exact changed or created lines directly and state its gitignored/untracked status.
 - Do NOT auto-commit or push unless the user explicitly asks.
 - Note that most harnesses load skill indexes at session start, so a newly created skill appears in the next fresh session.
-- Completion criterion: user has a clear diff and summary to approve.
+- Completion criterion: user has a visible diff/summary to approve, even when `.agents/` is gitignored.
 
 ## Anti-Drift Invariants
 
 - **No machine-local paths:** never write user home directories, OS drive letters, or WSL UNC paths; use repo-relative paths only.
 - **No silent duplication:** one rule lives in one place; do not copy `AGENTS.md` rules verbatim into `SKILL.md` or vice versa.
 - **No ephemeral status prose:** state what the codebase IS today, not historical sprint progress.
+- **No transient breakages or commit hashes:** report fresh regressions or compile errors in your reply; only record durable structural traps (and prune known baseline issues once fixed).
 - **No unverified edits:** if a command or file path was not checked in the repo, leave it out.
 
 ## Verification
