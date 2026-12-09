@@ -1,4 +1,5 @@
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -8,9 +9,30 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SKILL_DIR = REPO_ROOT / "skills" / "project-memory"
 SKILL_MD = SKILL_DIR / "SKILL.md"
-VALIDATOR = SKILL_DIR / "scripts" / "validate.py"
-PM_CLI = SKILL_DIR / "scripts" / "pm.py"
-INSTALLER = REPO_ROOT / "install.sh"
+SCRIPTS_DIR = SKILL_DIR / "scripts"
+VALIDATOR = SCRIPTS_DIR / "validate.py"
+PM_CLI = SCRIPTS_DIR / "pm.py"
+INSTALLER_PY = REPO_ROOT / "install.py"
+INSTALLER_SH = REPO_ROOT / "install.sh"
+
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from _links import (  # noqa: E402
+    create_dir_link,
+    is_link_or_junction,
+    is_unc_path,
+    link_matches_target,
+    remove_link_safely,
+)
+
+
+def make_home_env(home: Path | None) -> dict[str, str]:
+    env = os.environ.copy()
+    if home is not None:
+        env["HOME"] = str(home)
+        env["USERPROFILE"] = str(home)
+    return env
 
 
 def run_validator(*args: str) -> subprocess.CompletedProcess[str]:
@@ -22,27 +44,22 @@ def run_validator(*args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def run_pm(*args: str, home: Path | None = None) -> subprocess.CompletedProcess[str]:
-    env = os.environ.copy()
-    if home is not None:
-        env["HOME"] = str(home)
+def run_pm(*args: str, home: Path | None = None, pm_script: Path = PM_CLI) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [sys.executable, str(PM_CLI), *args],
+        [sys.executable, str(pm_script), *args],
         capture_output=True,
         text=True,
-        env=env,
+        env=make_home_env(home),
         check=False,
     )
 
 
 def run_installer(home: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    env = os.environ.copy()
-    env["HOME"] = str(home)
     return subprocess.run(
-        ["bash", str(INSTALLER), *args],
+        [sys.executable, str(INSTALLER_PY), *args],
         capture_output=True,
         text=True,
-        env=env,
+        env=make_home_env(home),
         check=False,
     )
 
@@ -360,29 +377,82 @@ class TestInstaller(unittest.TestCase):
             agents_link = home / ".agents" / "skills" / "project-memory"
             claude_link = home / ".claude" / "skills" / "project-memory"
 
-            self.assertTrue(agy_link.is_symlink())
-            self.assertEqual(os.readlink(agy_link), str(SKILL_DIR))
-            self.assertTrue(hermes_link.is_symlink())
-            self.assertTrue(agents_link.is_symlink())
+            self.assertTrue(is_link_or_junction(agy_link))
+            self.assertTrue(link_matches_target(agy_link, SKILL_DIR))
+            self.assertTrue(is_link_or_junction(hermes_link))
+            self.assertTrue(is_link_or_junction(agents_link))
             self.assertFalse(claude_link.exists())
 
             second = run_installer(home)
             self.assertEqual(second.returncode, 0, msg=second.stderr)
             self.assertIn("already linked", second.stdout)
 
-            # Foreign symlink in .claude must remain untouched during uninstall
+            # Foreign link in .claude must remain untouched during uninstall
             foreign = home / "other-skill"
             foreign.mkdir()
-            claude_link.parent.mkdir(parents=True)
-            claude_link.symlink_to(foreign)
+            create_dir_link(claude_link, foreign)
 
             uninstalled = run_installer(home, "--uninstall")
             self.assertEqual(uninstalled.returncode, 0, msg=uninstalled.stderr)
-            self.assertFalse(agy_link.exists())
-            self.assertFalse(hermes_link.exists())
-            self.assertFalse(agents_link.exists())
-            self.assertTrue(claude_link.is_symlink())
-            self.assertEqual(os.readlink(claude_link), str(foreign))
+            self.assertFalse(is_link_or_junction(agy_link))
+            self.assertFalse(is_link_or_junction(hermes_link))
+            self.assertFalse(is_link_or_junction(agents_link))
+            self.assertTrue(is_link_or_junction(claude_link))
+            self.assertTrue(link_matches_target(claude_link, foreign))
+
+    def test_copy_mode_and_safe_uninstall_requires_force(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            res = run_installer(home, "--target", "agents", "--copy")
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            dest = home / ".agents" / "skills" / "project-memory"
+            self.assertTrue((dest / "SKILL.md").is_file())
+            self.assertFalse(is_link_or_junction(dest))
+
+            # Without --force, copied dir is preserved
+            keep = run_installer(home, "--uninstall", "--target", "agents")
+            self.assertEqual(keep.returncode, 0, msg=keep.stderr)
+            self.assertTrue(dest.is_dir())
+            self.assertIn("--force", keep.stdout)
+
+            # With --force, copied project-memory dir is cleanly removed
+            removed = run_installer(home, "--uninstall", "--force", "--target", "agents")
+            self.assertEqual(removed.returncode, 0, msg=removed.stderr)
+            self.assertFalse(dest.exists())
+
+    @unittest.skipIf(os.name == "nt", "POSIX shell wrapper")
+    def test_install_sh_wrapper_forwards_to_install_py(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            ver = subprocess.run(
+                ["bash", str(INSTALLER_SH), "--version"],
+                capture_output=True,
+                text=True,
+                env=make_home_env(home),
+                check=False,
+            )
+            self.assertEqual(ver.returncode, 0, msg=ver.stderr)
+            self.assertIn("project-memory 1.1.0", ver.stdout)
+
+            dry = subprocess.run(
+                ["bash", str(INSTALLER_SH), "--dry-run"],
+                capture_output=True,
+                text=True,
+                env=make_home_env(home),
+                check=False,
+            )
+            self.assertEqual(dry.returncode, 0, msg=dry.stderr)
+            self.assertIn("[dry-run]", dry.stdout)
+
+    def test_links_helper_refuses_real_dir_and_detects_unc(self) -> None:
+        self.assertTrue(is_unc_path(Path(r"\\server\share\skills")))
+        self.assertFalse(is_unc_path(REPO_ROOT))
+        with tempfile.TemporaryDirectory() as tmp:
+            real_dir = Path(tmp) / "real"
+            real_dir.mkdir()
+            with self.assertRaises(ValueError):
+                remove_link_safely(real_dir)
+            self.assertTrue(real_dir.is_dir())
 
     def test_refuses_to_overwrite_existing_directory(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -454,8 +524,10 @@ class TestPmCli(unittest.TestCase):
             first = run_pm("wire", str(repo))
             self.assertEqual(first.returncode, 0, msg=first.stderr)
             link = repo / ".claude" / "skills" / "api-be-fe-integration"
-            self.assertTrue(link.is_symlink())
-            self.assertEqual(os.readlink(link), "../../.agents/skills/api-be-fe-integration")
+            self.assertTrue(is_link_or_junction(link))
+            self.assertTrue(link_matches_target(link, s))
+            if os.name != "nt":
+                self.assertEqual(os.readlink(link), "../../.agents/skills/api-be-fe-integration")
             self.assertIn("project-memory", (repo / "AGENTS.md").read_text(encoding="utf-8"))
 
             second = run_pm("wire", str(repo))
@@ -514,6 +586,130 @@ class TestPmCli(unittest.TestCase):
             st_ok = run_pm("status", str(repo), home=home)
             self.assertEqual(st_ok.returncode, 0, msg=st_ok.stderr)
             self.assertIn("Hermes trust: trusted", st_ok.stdout)
+
+
+class TestDoctorAndUpdate(unittest.TestCase):
+    def test_doctor_healthy_on_valid_repo_and_global_links(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            repo = root / "my-repo"
+            (home / ".hermes").mkdir(parents=True)
+            (home / ".hermes" / "config.yaml").write_text(
+                f"skills:\n  write_approval: true\n  trusted_project_dirs:\n    - {repo.resolve()}\n",
+                encoding="utf-8",
+            )
+            install_res = run_installer(home, "--target", "agents,hermes")
+            self.assertEqual(install_res.returncode, 0, msg=install_res.stderr)
+
+            skill = repo / ".agents" / "skills" / "api-be-fe-integration"
+            skill.mkdir(parents=True)
+            (skill / "SKILL.md").write_text(
+                "---\nname: api-be-fe-integration\ndescription: Use when wiring FE to BE.\n---\n# API\n",
+                encoding="utf-8",
+            )
+            wire_res = run_pm("wire", str(repo), home=home)
+            self.assertEqual(wire_res.returncode, 0, msg=wire_res.stderr)
+
+            doc = run_pm("doctor", str(repo), home=home)
+            self.assertEqual(doc.returncode, 0, msg=doc.stdout + doc.stderr)
+            self.assertIn("Verdict: HEALTHY", doc.stdout)
+            self.assertIn("Hermes skills.write_approval is enabled", doc.stdout)
+            self.assertIn("Hermes project trust enabled", doc.stdout)
+
+    def test_doctor_unhealthy_on_dangling_global_link_and_warns_write_approval(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            gone = root / "deleted-target"
+            gone.mkdir()
+            dangling = home / ".agents" / "skills" / "project-memory"
+            create_dir_link(dangling, gone)
+            gone.rmdir()
+
+            # Also install into ~/.hermes without write_approval enabled
+            (home / ".hermes").mkdir(parents=True)
+            create_dir_link(home / ".hermes" / "skills" / "project-memory", SKILL_DIR)
+
+            doc = run_pm("doctor", home=home)
+            self.assertEqual(doc.returncode, 1)
+            self.assertIn("Verdict: UNHEALTHY", doc.stdout)
+            self.assertIn("dangling link", doc.stdout)
+            self.assertIn("write_approval is not enabled", doc.stdout)
+
+    def test_update_check_dirty_refusal_and_fast_forward_with_local_bare_remote(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bare = root / "origin.git"
+            work1 = root / "clone1"
+            work2 = root / "clone2"
+
+            def git(cwd: Path, *args: str) -> None:
+                res = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, check=False)
+                self.assertEqual(res.returncode, 0, msg=f"git {args} failed: {res.stderr}")
+
+            bare.mkdir()
+            git(bare, "init", "--bare", "-b", "v1")
+            work1.mkdir()
+            git(work1, "init", "-b", "v1")
+            shutil.copytree(SKILL_DIR, work1 / "skills" / "project-memory")
+            skill_md_1 = work1 / "skills" / "project-memory" / "SKILL.md"
+            skill_md_1.write_text(
+                skill_md_1.read_text(encoding="utf-8").replace("version: 1.1.0", "version: 1.0.9"),
+                encoding="utf-8",
+            )
+            git(work1, "add", ".")
+            git(work1, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "v1.0.9")
+            git(work1, "remote", "add", "origin", str(bare))
+            git(work1, "push", "-u", "origin", "v1")
+
+            # Clone 2 pushes version 1.1.0 to bare origin
+            res_clone = subprocess.run(
+                ["git", "clone", "-b", "v1", str(bare), str(work2)], capture_output=True, text=True, check=False
+            )
+            self.assertEqual(res_clone.returncode, 0, msg=res_clone.stderr)
+            skill_md_2 = work2 / "skills" / "project-memory" / "SKILL.md"
+            skill_md_2.write_text(
+                skill_md_2.read_text(encoding="utf-8").replace("version: 1.0.9", "version: 1.1.0"),
+                encoding="utf-8",
+            )
+            git(work2, "add", ".")
+            git(work2, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "v1.1.0")
+            git(work2, "push", "origin", "v1")
+
+            pm_in_work1 = work1 / "skills" / "project-memory" / "scripts" / "pm.py"
+
+            # --check sees 1 commit behind without mutating work1
+            chk = run_pm("update", "--check", pm_script=pm_in_work1)
+            self.assertEqual(chk.returncode, 0, msg=chk.stderr)
+            self.assertIn("Update available: 1 commit(s) behind", chk.stdout)
+
+            # Dirty working tree refuses update
+            dirty_file = work1 / "dirty.txt"
+            dirty_file.write_text("uncommitted\n", encoding="utf-8")
+            refused = run_pm("update", pm_script=pm_in_work1)
+            self.assertEqual(refused.returncode, 1)
+            self.assertIn("uncommitted changes", refused.stderr)
+            dirty_file.unlink()
+
+            # Clean update fast-forwards and reports old -> new version
+            applied = run_pm("update", pm_script=pm_in_work1)
+            self.assertEqual(applied.returncode, 0, msg=applied.stderr)
+            self.assertIn("v1.0.9 -> v1.1.0", applied.stdout)
+
+            # Second update reports already up to date
+            again = run_pm("update", pm_script=pm_in_work1)
+            self.assertEqual(again.returncode, 0, msg=again.stderr)
+            self.assertIn("Already up to date", again.stdout)
+
+    def test_update_on_standalone_copy_prints_upgrade_instructions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            copy_dir = Path(tmp) / "project-memory"
+            shutil.copytree(SKILL_DIR, copy_dir)
+            res = run_pm("update", pm_script=copy_dir / "scripts" / "pm.py")
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            self.assertIn("standalone non-git copy", res.stdout)
+            self.assertIn("npx skills add Harsya1/project-memory", res.stdout)
 
 
 if __name__ == "__main__":

@@ -1,9 +1,9 @@
 ---
 name: project-memory
 description: Use when creating or updating workflow or project SKILL.md.
-version: 1.0.3
+version: 1.1.0
 author: Harsya1 (github.com/Harsya1)
-argument-hint: "[init|save|audit|status|wire] [target]"
+argument-hint: "[init|save|audit|status|wire|doctor|update] [target]"
 license: MIT
 platforms: [linux, macos, windows]
 metadata:
@@ -19,15 +19,17 @@ Skills are executable playbooks distilled from real tasks, not passive Obsidian-
 
 ## Commands
 
-Invoke as `/project-memory <subcommand>` (or `$project-memory` in Codex, or natural language). Resolve `<skill-dir>` as the directory containing this `SKILL.md` (in Hermes: `${HERMES_SKILL_DIR}`).
+Invoke as `/project-memory <subcommand>` (or `$project-memory` in Codex, or natural language). Resolve `<skill-dir>` as the directory containing this `SKILL.md` (in Hermes: `${HERMES_SKILL_DIR}`). On native Windows, use `python` (or `py -3`) where `python3` is shown.
 
 | Command | Action |
 | :--- | :--- |
 | `/project-memory init` | Read [init-playbook.md](./references/init-playbook.md). Scan README, architecture docs, PRDs, per-feature technical specs, manifests, and goals to create/refresh `.agents/skills/<repo-slug>/SKILL.md` as the verified build reference and propose 1–3 candidate topic skills. |
 | `/project-memory save [topic]` *(default)* | Extract or patch a procedural workflow skill at `.agents/skills/<topic-slug>/SKILL.md` (or `~/.agents/skills/<topic-slug>/SKILL.md` only on explicit global request). |
 | `/project-memory audit [skill]` | Verify all `.agents/skills/*/SKILL.md` (or named skill) against disk, fix drift, prune fixed pitfalls, validate, and emit `patched` or `up to date`. |
-| `/project-memory status` | Run `python3 <skill-dir>/scripts/pm.py status` ([pm.py](./scripts/pm.py)): read-only inventory of skills, line counts, strict validation, Claude symlinks, Hermes trust, `AGENTS.md` trigger, and gitignore status. |
+| `/project-memory status` | Run `python3 <skill-dir>/scripts/pm.py status` ([pm.py](./scripts/pm.py)): read-only inventory of skills, line counts, strict validation, Claude links, Hermes trust, `AGENTS.md` trigger, and gitignore status. |
 | `/project-memory wire` | Run `python3 <skill-dir>/scripts/pm.py wire --dry-run` (then apply on confirmation) to safely link `.claude/skills/<slug>`, add the `AGENTS.md` trigger snippet, and advise on `hermes skills trust` (`--trust-hermes` to execute). |
+| `/project-memory doctor` | Run `python3 <skill-dir>/scripts/pm.py doctor [repo]`: full `HEALTHY` / `UNHEALTHY` check across Python/git runtime, global harness links, Hermes `write_approval`, and target repo skills. |
+| `/project-memory update` | Run `python3 <skill-dir>/scripts/pm.py update --check` (then apply without `--check` on confirmation) to fast-forward a git install (`v<old> -> v<new>`) or show the upgrade command for standalone installs. |
 
 If invoked without a subcommand, route to `save` (or `init` when the user asks to bootstrap a project from its docs).
 
