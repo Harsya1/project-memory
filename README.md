@@ -13,7 +13,7 @@ Install `project-memory` once globally so any coding agent—**Antigravity / Gem
 ## Quick Start
 
 ```bash
-git clone <your-repo-url> project-memory
+git clone https://github.com/Harsya1/project-memory.git
 cd project-memory
 ./install.sh --dry-run   # preview detected harnesses
 ./install.sh             # symlink into detected harnesses + ~/.agents/skills

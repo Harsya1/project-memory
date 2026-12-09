@@ -7,35 +7,60 @@ import argparse
 import re
 import sys
 from pathlib import Path
+from typing import Iterator
 
 NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 TOP_KEY_RE = re.compile(r"^([A-Za-z0-9_-]+):(.*)$")
 LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
 FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+INLINE_COMMENT_RE = re.compile(r"\s+#.*$")
+COMMIT_REF_RE = re.compile(r"(?i)\b(?:commit|rev|sha)\s+`?([0-9a-f]{7,40})`?\b")
+FULL_SHA_RE = re.compile(r"(?<![0-9a-fA-F/_-])([0-9a-f]{40})(?![0-9a-fA-F/_-])")
 LOCAL_PATH_PATTERNS = (
     re.compile(r"(?<![\w.-])/(?:home|Users)/[^\s`\"')>]+"),
     re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:\\[^\s`\"')>]+"),
     re.compile(r"\\\\wsl(?:\.localhost|\$)\\[^\s`\"')>]+"),
 )
 
+BLOCK_INDICATORS = frozenset({">", ">-", ">+", "|", "|-", "|+"})
 MAX_NAME_CHARS = 64
 MAX_DESC_CHARS = 1024
 HERMES_DESC_CHARS = 60
 MAX_RECOMMENDED_BODY_LINES = 200
 
 
-def unquote_yaml_scalar(raw: str) -> str:
-    value = raw.strip()
-    if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
-        return value[1:-1].replace('\\"', '"').replace("\\\\", "\\")
-    if len(value) >= 2 and value[0] == "'" and value[-1] == "'":
-        return value[1:-1].replace("''", "'")
-    return value
+def parse_quoted_scalar(quote: str, text: str) -> tuple[str | None, bool]:
+    """Parse a single- or double-quoted YAML scalar; returns (value, closed)."""
+    out: list[str] = []
+    i = 1
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if quote == '"' and ch == "\\":
+            if i + 1 >= n:
+                return None, False
+            nxt = text[i + 1]
+            out.append("\n" if nxt == "n" else "\t" if nxt == "t" else nxt)
+            i += 2
+            continue
+        if ch == quote:
+            if quote == "'" and i + 1 < n and text[i + 1] == "'":
+                out.append("'")
+                i += 2
+                continue
+            trailing = text[i + 1 :].strip()
+            if trailing and not trailing.startswith("#"):
+                return None, False
+            return "".join(out), True
+        out.append(ch)
+        i += 1
+    return None, False
 
 
-def parse_frontmatter(block: str) -> dict[str, str]:
+def parse_frontmatter(block: str) -> tuple[dict[str, str], list[str]]:
     """Parse top-level scalar fields from YAML frontmatter using stdlib only."""
     fields: dict[str, str] = {}
+    errors: list[str] = []
     lines = block.splitlines()
     i = 0
     while i < len(lines):
@@ -49,27 +74,66 @@ def parse_frontmatter(block: str) -> dict[str, str]:
             i += 1
             continue
         key, rest = match.group(1), match.group(2).strip()
-        if rest in (">", ">-", ">+", "|", "|-", "|+"):
-            is_folded = rest.startswith(">")
+        if key in fields:
+            errors.append(f"Duplicate frontmatter key: {key!r}.")
+
+        indicator = INLINE_COMMENT_RE.sub("", rest).strip()
+        if indicator in BLOCK_INDICATORS:
+            is_folded = indicator.startswith(">")
             i += 1
             block_lines: list[str] = []
             while i < len(lines) and (lines[i].startswith((" ", "\t")) or not lines[i].strip()):
                 block_lines.append(lines[i].strip())
                 i += 1
-            joined = " ".join(p for p in block_lines if p) if is_folded else "\n".join(block_lines).strip()
-            fields[key] = joined
+            fields[key] = " ".join(p for p in block_lines if p) if is_folded else "\n".join(block_lines).strip()
             continue
-        fields[key] = unquote_yaml_scalar(rest)
+
+        if rest.startswith(('"', "'")):
+            quote = rest[0]
+            combined = rest
+            val, closed = parse_quoted_scalar(quote, combined)
+            i += 1
+            while not closed and i < len(lines) and (lines[i].startswith((" ", "\t")) or not lines[i].strip()):
+                part = lines[i].strip()
+                if part:
+                    combined = f"{combined} {part}"
+                    val, closed = parse_quoted_scalar(quote, combined)
+                i += 1
+            if not closed or val is None:
+                errors.append(f"Invalid or unclosed {quote}-quoted value for frontmatter key {key!r}.")
+            else:
+                fields[key] = val
+            continue
+
+        if not rest:
+            fields[key] = ""
+            i += 1
+            while i < len(lines) and (lines[i].startswith((" ", "\t")) or not lines[i].strip()):
+                i += 1
+            continue
+
+        plain_parts = [INLINE_COMMENT_RE.sub("", rest).strip()]
         i += 1
-    return fields
+        if not rest.startswith(("[", "{")):
+            while i < len(lines) and lines[i].startswith((" ", "\t")):
+                part = lines[i].strip()
+                if not part or part.startswith("#"):
+                    i += 1
+                    continue
+                plain_parts.append(INLINE_COMMENT_RE.sub("", part).strip())
+                i += 1
+        plain = " ".join(p for p in plain_parts if p)
+        if not plain.startswith(("[", "{")) and ": " in plain:
+            errors.append(f"Unquoted ': ' in frontmatter key {key!r}; wrap value in quotes for valid YAML.")
+        fields[key] = plain
+    return fields, errors
 
 
-def strip_fenced_blocks(text: str) -> str:
-    kept: list[str] = []
+def iter_non_fenced_lines(text: str, start_lineno: int = 1) -> Iterator[tuple[int, str]]:
     in_fence = False
     fence_char = ""
     fence_len = 0
-    for line in text.splitlines():
+    for lineno, line in enumerate(text.splitlines(), start=start_lineno):
         m = FENCE_RE.match(line)
         if m:
             marker = m.group(1)
@@ -81,8 +145,11 @@ def strip_fenced_blocks(text: str) -> str:
                 in_fence = False
             continue
         if not in_fence:
-            kept.append(line)
-    return "\n".join(kept)
+            yield lineno, line
+
+
+def looks_like_git_sha(token: str) -> bool:
+    return any(c.isdigit() for c in token) and any(c in "abcdefABCDEF" for c in token)
 
 
 def validate_skill(path: Path, strict_hermes: bool = False) -> tuple[list[str], list[str]]:
@@ -106,8 +173,12 @@ def validate_skill(path: Path, strict_hermes: bool = False) -> tuple[list[str], 
         return ["Frontmatter is missing closing '---' delimiter."], warnings
 
     fm_raw = content[3 : 3 + close_match.start()].lstrip("\r\n")
-    body = content[3 + close_match.end() :]
-    fields = parse_frontmatter(fm_raw)
+    body_offset = 3 + close_match.end()
+    body = content[body_offset:]
+    body_start_lineno = content[:body_offset].count("\n") + 1
+
+    fields, fm_errors = parse_frontmatter(fm_raw)
+    errors.extend(fm_errors)
 
     name = fields.get("name", "")
     if not name:
@@ -152,22 +223,31 @@ def validate_skill(path: Path, strict_hermes: bool = False) -> tuple[list[str], 
                 break
 
     skill_dir = skill_file.resolve().parent
-    clean_body = re.sub(r"`[^`]*`", "", strip_fenced_blocks(body))
-    for match in LINK_RE.finditer(clean_body):
-        raw_target = match.group(1).strip()
-        if raw_target.startswith("<") and ">" in raw_target:
-            target = raw_target[1 : raw_target.index(">")]
-        else:
-            target = raw_target.split()[0] if raw_target else ""
-        if not target or target.startswith(("#", "http://", "https://", "mailto:", "file://")):
-            continue
-        if "<" in target or ">" in target:
-            continue
-        rel_path = target.split("#", 1)[0].split("?", 1)[0]
-        if not rel_path:
-            continue
-        if not (skill_dir / rel_path).exists():
-            errors.append(f"Broken relative link: {target!r} (expected at {skill_dir / rel_path}).")
+    for lineno, line in iter_non_fenced_lines(body, start_lineno=body_start_lineno):
+        for pat in (COMMIT_REF_RE, FULL_SHA_RE):
+            m = pat.search(line)
+            if m and looks_like_git_sha(m.group(1)):
+                warnings.append(
+                    f"Line {lineno}: git commit hash ({m.group(1)!r}) detected; avoid recording transient commits in SKILL.md."
+                )
+                break
+
+        clean_line = re.sub(r"`[^`]*`", "", line)
+        for match in LINK_RE.finditer(clean_line):
+            raw_target = match.group(1).strip()
+            if raw_target.startswith("<") and ">" in raw_target:
+                target = raw_target[1 : raw_target.index(">")]
+            else:
+                target = raw_target.split()[0] if raw_target else ""
+            if not target or target.startswith(("#", "http://", "https://", "mailto:", "file://")):
+                continue
+            if "<" in target or ">" in target:
+                continue
+            rel_path = target.split("#", 1)[0].split("?", 1)[0]
+            if not rel_path:
+                continue
+            if not (skill_dir / rel_path).exists():
+                errors.append(f"Broken relative link: {target!r} (expected at {skill_dir / rel_path}).")
 
     return errors, warnings
 
