@@ -9,12 +9,22 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 SKILL_DIR = REPO_ROOT / "skills" / "project-memory"
 SKILL_MD = SKILL_DIR / "SKILL.md"
 VALIDATOR = SKILL_DIR / "scripts" / "validate.py"
+PM_CLI = SKILL_DIR / "scripts" / "pm.py"
 INSTALLER = REPO_ROOT / "install.sh"
 
 
 def run_validator(*args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, str(VALIDATOR), *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def run_pm(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(PM_CLI), *args],
         capture_output=True,
         text=True,
         check=False,
@@ -316,6 +326,91 @@ class TestInstaller(unittest.TestCase):
             existing = home / ".agents" / "skills" / "project-memory"
             existing.mkdir(parents=True)
             res = run_installer(home, "--target", "agents")
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("refusing to overwrite", res.stderr)
+
+
+class TestPmCli(unittest.TestCase):
+    def test_status_on_empty_repo_suggests_init(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            res = run_pm("status", tmp)
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            self.assertIn("/project-memory init", res.stdout)
+            self.assertIn("AGENTS.md trigger: missing", res.stdout)
+
+    def test_status_reports_valid_and_invalid_skills_and_stray_flat_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            ok_dir = repo / ".agents" / "skills" / "bff-api-development"
+            ok_dir.mkdir(parents=True)
+            (ok_dir / "SKILL.md").write_text(
+                "---\nname: bff-api-development\ndescription: Use when building BFF APIs.\n---\n# BFF\n",
+                encoding="utf-8",
+            )
+            bad_dir = repo / ".agents" / "skills" / "broken-skill"
+            bad_dir.mkdir(parents=True)
+            (bad_dir / "SKILL.md").write_text(
+                "---\nname: wrong-name\ndescription: Missing trigger\n---\n# Broken\n",
+                encoding="utf-8",
+            )
+            (repo / ".agents" / "skills" / "flat-mistake.md").write_text("# Stray\n", encoding="utf-8")
+
+            res = run_pm("status", str(repo))
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("bff-api-development: OK", res.stdout)
+            self.assertIn("broken-skill: ERROR", res.stdout)
+            self.assertIn("flat-mistake.md", res.stderr)
+
+    def test_wire_dry_run_makes_no_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            s = repo / ".agents" / "skills" / "api-be-fe-integration"
+            s.mkdir(parents=True)
+            (s / "SKILL.md").write_text(
+                "---\nname: api-be-fe-integration\ndescription: Use when wiring FE to BE.\n---\n# API\n",
+                encoding="utf-8",
+            )
+            res = run_pm("wire", str(repo), "--dry-run")
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            self.assertIn("[dry-run]", res.stdout)
+            self.assertFalse((repo / ".claude").exists())
+            self.assertFalse((repo / "AGENTS.md").exists())
+
+    def test_wire_links_claude_updates_agents_md_and_is_idempotent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            s = repo / ".agents" / "skills" / "api-be-fe-integration"
+            s.mkdir(parents=True)
+            (s / "SKILL.md").write_text(
+                "---\nname: api-be-fe-integration\ndescription: Use when wiring FE to BE.\n---\n# API\n",
+                encoding="utf-8",
+            )
+            (repo / "AGENTS.md").write_text("# Repo Rules\n", encoding="utf-8")
+
+            first = run_pm("wire", str(repo))
+            self.assertEqual(first.returncode, 0, msg=first.stderr)
+            link = repo / ".claude" / "skills" / "api-be-fe-integration"
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(os.readlink(link), "../../.agents/skills/api-be-fe-integration")
+            self.assertIn("project-memory", (repo / "AGENTS.md").read_text(encoding="utf-8"))
+
+            second = run_pm("wire", str(repo))
+            self.assertEqual(second.returncode, 0, msg=second.stderr)
+            self.assertIn("already linked", second.stdout)
+            self.assertIn("already present", second.stdout)
+
+    def test_wire_refuses_to_overwrite_non_symlink_in_claude_skills(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            s = repo / ".agents" / "skills" / "api-be-fe-integration"
+            s.mkdir(parents=True)
+            (s / "SKILL.md").write_text(
+                "---\nname: api-be-fe-integration\ndescription: Use when wiring FE to BE.\n---\n# API\n",
+                encoding="utf-8",
+            )
+            existing = repo / ".claude" / "skills" / "api-be-fe-integration"
+            existing.mkdir(parents=True)
+            res = run_pm("wire", str(repo), "--skip-agents-md")
             self.assertEqual(res.returncode, 1)
             self.assertIn("refusing to overwrite", res.stderr)
 

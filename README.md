@@ -44,6 +44,18 @@ mkdir -p .claude/skills
 ln -sfn ../../.agents/skills/<skill-slug> .claude/skills/<skill-slug>
 ```
 
+## Commands
+
+Invoke directly as `/project-memory <subcommand>` in Antigravity, Claude Code, Hermes, OpenCode, or Cursor (`$project-memory` in Codex):
+
+| Command | Purpose |
+| :--- | :--- |
+| `/project-memory init` | Read README, architecture docs, PRDs, per-feature technical specs, manifests, and goals to create `.agents/skills/<repo-slug>/SKILL.md` as the initial build reference and propose 1–3 candidate topic skills. |
+| `/project-memory save [topic]` *(default)* | Extract or patch a procedural workflow skill at `.agents/skills/<topic-slug>/SKILL.md` (or `~/.agents/skills/<topic-slug>/SKILL.md` on explicit global request). |
+| `/project-memory audit [skill]` | Verify all `.agents/skills/*/SKILL.md` (or a named skill) against disk, fix drift, and prune fixed pitfalls. |
+| `/project-memory status` | Read-only inventory, line counts, strict validation, `.claude/skills` symlinks, `AGENTS.md` trigger, and `.gitignore` check (`scripts/pm.py status`). |
+| `/project-memory wire` | Safely create relative `.claude/skills/<slug>` symlinks and append the `AGENTS.md` trigger snippet (`scripts/pm.py wire`). |
+
 ## Topic Skills vs Repo Baseline
 
 Every skill uses the standard `<skill-slug>/SKILL.md` folder layout (never flat `.md` files) so all harnesses auto-discover it:
@@ -75,6 +87,8 @@ Self-improvement review: Skill '<skill-slug>' up to date (.agents/skills/<skill-
 
 ```bash
 python3 skills/project-memory/scripts/validate.py --strict-hermes skills/project-memory/SKILL.md
+python3 skills/project-memory/scripts/pm.py status /path/to/target-repo
+python3 skills/project-memory/scripts/pm.py wire /path/to/target-repo --dry-run
 python3 -m unittest discover -s tests -v
 bash -n install.sh
 ```

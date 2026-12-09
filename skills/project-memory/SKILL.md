@@ -1,7 +1,8 @@
 ---
 name: project-memory
 description: Use when creating or updating workflow or project SKILL.md.
-version: 1.0.1
+version: 1.0.2
+argument-hint: "[init|save|audit|status|wire] [target]"
 license: MIT
 platforms: [linux, macos, windows]
 ---
@@ -10,6 +11,20 @@ platforms: [linux, macos, windows]
 
 Extract and maintain **actionable procedural skills** across AI coding harnesses—defaulting to specific topic/workflow skills at `.agents/skills/<topic-slug>/SKILL.md` (such as `api-be-fe-integration` or `bff-api-development`), plus an optional cross-cutting repo baseline at `.agents/skills/<repo-slug>/SKILL.md`.
 Skills are executable playbooks distilled from real tasks, not passive Obsidian-style wiki notes. Every claim and snippet must match the current repository on disk; updates replace and prune stale rules instead of accumulating changelog sediment.
+
+## Commands
+
+Invoke as `/project-memory <subcommand>` (or `$project-memory` in Codex, or natural language):
+
+| Command | Action |
+| :--- | :--- |
+| `/project-memory init` | Read [init-playbook.md](./references/init-playbook.md). Scan README, architecture docs, PRDs, per-feature technical specs, manifests, and goals to create/refresh `.agents/skills/<repo-slug>/SKILL.md` as the verified build reference and propose 1–3 candidate topic skills. |
+| `/project-memory save [topic]` *(default)* | Extract or patch a procedural workflow skill at `.agents/skills/<topic-slug>/SKILL.md` (or `~/.agents/skills/<topic-slug>/SKILL.md` only on explicit global request). |
+| `/project-memory audit [skill]` | Verify all `.agents/skills/*/SKILL.md` (or named skill) against disk, fix drift, prune fixed pitfalls, validate, and emit `patched` or `up to date`. |
+| `/project-memory status` | Run `python3 <path-to-project-memory>/scripts/pm.py status` ([pm.py](./scripts/pm.py)): read-only inventory of skills, line counts, strict validation, Claude symlinks, `AGENTS.md` trigger, and gitignore status. |
+| `/project-memory wire` | Run `python3 <path-to-project-memory>/scripts/pm.py wire --dry-run` (then apply on confirmation) to safely link `.claude/skills/<slug>` and add the `AGENTS.md` trigger snippet. |
+
+If invoked without a subcommand, route to `save` (or `init` when the user asks to bootstrap a project from its docs).
 
 ## When to Use
 
