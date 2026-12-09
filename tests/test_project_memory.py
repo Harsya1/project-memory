@@ -148,6 +148,95 @@ class TestValidator(unittest.TestCase):
             self.assertIn("WARN", res.stderr)
             self.assertIn("205 lines", res.stderr)
 
+    def test_parses_multiline_quoted_and_inline_comments(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            skill_dir = Path(tmp) / "yaml-edge"
+            skill_dir.mkdir()
+            f = skill_dir / "SKILL.md"
+            f.write_text(
+                "---\n"
+                "name: yaml-edge  # inline comment\n"
+                'description: "Use when working on\n'
+                '  yaml-edge: strict."\n'
+                "---\n\n"
+                "# Body\n",
+                encoding="utf-8",
+            )
+            res = run_validator("--strict-hermes", str(f))
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            self.assertEqual(res.stderr.strip(), "")
+
+    def test_rejects_unclosed_quote_duplicate_key_and_unquoted_colon(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            skill_dir = Path(tmp) / "bad-yaml"
+            skill_dir.mkdir()
+            f = skill_dir / "SKILL.md"
+            f.write_text(
+                "---\n"
+                "name: bad-yaml\n"
+                "name: bad-yaml\n"
+                "description: Use when testing: unquoted colon.\n"
+                'extra: "unclosed\n'
+                "---\n\n"
+                "# Body\n",
+                encoding="utf-8",
+            )
+            res = run_validator(str(f))
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("Duplicate frontmatter key", res.stderr)
+            self.assertIn("Unquoted ': '", res.stderr)
+            self.assertIn("unclosed", res.stderr)
+
+    def test_warns_on_commit_hash_without_hex_color_false_positives(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            skill_dir = Path(tmp) / "sha-check"
+            skill_dir.mkdir()
+            f = skill_dir / "SKILL.md"
+            f.write_text(
+                "---\nname: sha-check\ndescription: Use when testing.\n---\n"
+                "Brand color #14A1C5 and commit default are fine.\n"
+                "Regression fixed in commit `b1a5937`.\n",
+                encoding="utf-8",
+            )
+            res = run_validator("--strict-hermes", str(f))
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            self.assertIn("b1a5937", res.stderr)
+            self.assertNotIn("14A1C5", res.stderr)
+            self.assertNotIn("default", res.stderr)
+
+    def test_accepts_in_repo_sibling_related_skill_link_and_backticked_global_name(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            skills_root = Path(tmp) / ".agents" / "skills"
+            sibling = skills_root / "domain-guide"
+            main_skill = skills_root / "my-app"
+            sibling.mkdir(parents=True)
+            main_skill.mkdir(parents=True)
+            (sibling / "SKILL.md").write_text(
+                "---\nname: domain-guide\ndescription: Use when styling domain UI.\n---\n# Guide\n",
+                encoding="utf-8",
+            )
+            f = main_skill / "SKILL.md"
+            f.write_text(
+                "---\nname: my-app\ndescription: Use when working on my-app.\n---\n"
+                "## Related Skills\n"
+                "- `legacy-global-skill` — older global skill.\n"
+                "- [domain-guide](../domain-guide/SKILL.md) — UI rules.\n",
+                encoding="utf-8",
+            )
+            res = run_validator("--strict-hermes", str(f))
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            self.assertEqual(res.stderr.strip(), "")
+
+            f.write_text(
+                "---\nname: my-app\ndescription: Use when working on my-app.\n---\n"
+                "## Related Skills\n"
+                "- [missing](../missing-skill/SKILL.md) — broken.\n",
+                encoding="utf-8",
+            )
+            bad = run_validator("--strict-hermes", str(f))
+            self.assertEqual(bad.returncode, 1)
+            self.assertIn("../missing-skill/SKILL.md", bad.stderr)
+
 
 class TestInstaller(unittest.TestCase):
     def test_dry_run_makes_no_changes(self) -> None:

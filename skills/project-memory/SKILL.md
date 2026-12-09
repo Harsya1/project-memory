@@ -7,8 +7,8 @@ platforms: [linux, macos, windows]
 
 # Project Memory
 
-Maintain a repository's shared project skill at `.agents/skills/<project-slug>/SKILL.md` (with optional `references/*.md`) as the single source of truth across all AI coding harnesses.
-Every claim written must match the current repository on disk; updates replace and prune stale rules instead of accumulating changelog sediment.
+Maintain a repository's shared project skill at `.agents/skills/<project-slug>/SKILL.md` (with optional `references/*.md`) as the verified source of truth across all AI coding harnesses.
+Every claim written must match the current repository on disk; updates build continuously on existing project/domain skills while replacing and pruning stale rules instead of accumulating changelog sediment.
 
 ## When to Use
 
@@ -47,11 +47,11 @@ Every claim written must match the current repository on disk; updates replace a
 ## Procedure
 
 ### 1. Survey Existing Memory
-Search `.agents/skills/`, `.claude/skills/`, and `AGENTS.md` in the target repo.
-- If a project skill already exists, extend and prune it in place. Never create versioned sibling copies (`-v2`, `-v3`).
+Search `.agents/skills/`, `.claude/skills/`, `AGENTS.md`, and any active companion or legacy global skills for this repo.
+- If `.agents/skills/<project-slug>/SKILL.md` already exists, extend and prune it in place. Never create versioned sibling copies (`-v2`, `-v3`).
+- If other project or domain skills already exist (in-repo or global), read them first without deleting or forcing removal. Note what they already cover accurately, what gaps need deeper repo-level detail, and where older claims conflict with current code.
 - Check git visibility (`git check-ignore -q .agents/skills/<project-slug>/SKILL.md`). If gitignored, flag it to the user so they can decide between local-only memory or un-ignoring `.agents/skills/`.
-- If a legacy global skill covers the same repo, remind the user to disable or archive it so harnesses do not load conflicting rules.
-- Completion criterion: exact target path `<repo>/.agents/skills/<project-slug>/SKILL.md`, gitignore status, and legacy overlap checked.
+- Completion criterion: target path `<repo>/.agents/skills/<project-slug>/SKILL.md`, gitignore status, and existing companion/legacy skill coverage checked.
 
 ### 2. Verify Facts Against Disk
 Inspect current repository files, config, scripts, and recent git history for every candidate fact.
@@ -62,6 +62,7 @@ Inspect current repository files, config, scripts, and recent git history for ev
 ### 3. Write, Replace, and Prune
 - **New skill:** start from [project-skill-template.md](./references/project-skill-template.md).
 - **Existing skill:** audit every existing section against current code first. Replace outdated wording and delete obsolete rules before adding new ones.
+- **Continuity & cross-check:** when companion or legacy skills exist for the repo, do not duplicate their accurate specialist rules verbatim. Focus on missing gaps, sharper repo-wide invariants, and deeper verified details, then list them under `## Related Skills` (backticked names for global skills, relative links for in-repo siblings) with the precedence rule: agents may continue using existing skills and cross-check here, and when an older skill conflicts with current code on disk, this verified `SKILL.md` wins.
 - **Frontmatter rules:**
   - `name` matches `<project-slug>`.
   - `description` starts with `Use when`, states triggering context only (never summarizes workflow), ends with a period, and stays **<= 60 characters** so Hermes Agent does not clip or reject it.
@@ -78,11 +79,16 @@ python3 <path-to-project-memory>/scripts/validate.py --strict-hermes .agents/ski
 Fix every reported error and warning until exit code is `0`.
 - Completion criterion: validator exits `0` with zero errors.
 
-### 5. Present Diff for Human Review
-Show `git diff` alongside a brief summary grouped into **Added**, **Updated**, and **Pruned**. When the skill is untracked or gitignored (`git diff` is empty), show the exact changed or created lines directly and state its gitignored/untracked status.
+### 5. Emit Status Banner and Present Diff
+Start the memory update report with the exact status line matching what happened:
+- Created new skill: `Skill '<project-slug>' created! (<path>)`
+- Updated or pruned existing skill: `Self-improvement review: Skill '<project-slug>' patched (<path>)`
+- Audited against disk with no changes needed: `Self-improvement review: Skill '<project-slug>' up to date (<path>)`
+
+Follow the banner with `git diff` and a brief **Added / Updated / Pruned** summary. When the skill is untracked or gitignored (`git diff` is empty), show the exact changed or created lines directly and state its gitignored/untracked status.
 - Do NOT auto-commit or push unless the user explicitly asks.
 - Note that most harnesses load skill indexes at session start, so a newly created skill appears in the next fresh session.
-- Completion criterion: user has a visible diff/summary to approve, even when `.agents/` is gitignored.
+- Completion criterion: exact status banner emitted and user has a visible diff/summary to approve, even when `.agents/` is gitignored.
 
 ## Anti-Drift Invariants
 
@@ -98,4 +104,5 @@ Show `git diff` alongside a brief summary grouped into **Added**, **Updated**, a
 - [ ] `description` starts with `Use when`, ends with `.`, and is <= 60 characters
 - [ ] Every referenced file path, command, and relative link exists in the repo
 - [ ] `validate.py --strict-hermes` exits `0`
-- [ ] `git diff` and Added/Updated/Pruned summary presented to the user
+- [ ] Companion/legacy skills (if any) cross-referenced in `## Related Skills` with precedence rule instead of duplicated
+- [ ] Exact status banner (`created!`, `patched`, or `up to date`) plus diff and Added/Updated/Pruned summary presented to the user
