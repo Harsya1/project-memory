@@ -2,12 +2,12 @@
 
 A cross-harness meta-skill built on the [Agent Skills (`agentskills.io`)](https://agentskills.io/specification) open standard.
 
-Install `project-memory` once globally so any coding agent—**Antigravity / Gemini CLI**, **Claude Code**, **Hermes Agent**, **Codex**, **Cursor**, or **OpenCode**—can create, update, validate, and prune a repository's shared project skill at `.agents/skills/<project>/SKILL.md`.
+Install `project-memory` once globally so any coding agent—**Antigravity / Gemini CLI**, **Claude Code**, **Hermes Agent**, **Codex**, **Cursor**, or **OpenCode**—can organically extract, update, validate, and prune **actionable procedural skills** inside a repository (default: `.agents/skills/<topic-slug>/SKILL.md`, e.g. `api-be-fe-integration` or `bff-api-development`, plus an optional cross-cutting repo baseline).
 
 ## Why
 
-- **Single source of truth:** Project invariants, code maps, verification commands, and pitfalls live inside the target repo and travel with git branches.
-- **Coexistence & cross-check:** Builds continuously on existing project/domain skills without forcing removal—filling missing repo-wide detail and setting clear precedence when older skills conflict with disk.
+- **Procedural playbooks, not passive notes:** Captures concrete workflow steps, wrong-vs-right code snippets, pitfalls, and verification checks after real tasks—so harnesses load only the topic skill needed for the current job.
+- **Coexistence & cross-check:** Builds continuously on existing project/domain skills without forcing removal—filling missing details and setting clear precedence when older skills conflict with disk.
 - **Anti-drift by default:** Updates replace stale rules and prune obsolete items instead of appending session logs or creating `-v2` / `-v3` copies.
 - **Zero dependencies:** Pure Markdown + a Python 3 stdlib validator + a minimal symlink installer.
 
@@ -37,20 +37,28 @@ To target specific harnesses or uninstall later:
 | **Codex / Cursor / OpenCode** | `~/.agents/skills/` | `.agents/skills/` |
 | **Claude Code** | `~/.claude/skills/` | `.claude/skills/` *(symlink to `.agents/skills/`)* |
 
-For repos that also use **Claude Code**, expose the canonical project skill without duplicating files:
+For repos that also use **Claude Code**, expose each skill without duplicating files:
 
 ```bash
 mkdir -p .claude/skills
-ln -sfn ../../.agents/skills/<project-slug> .claude/skills/<project-slug>
+ln -sfn ../../.agents/skills/<skill-slug> .claude/skills/<skill-slug>
 ```
+
+## Topic Skills vs Repo Baseline
+
+Every skill uses the standard `<skill-slug>/SKILL.md` folder layout (never flat `.md` files) so all harnesses auto-discover it:
+
+- **Topic / workflow skill (default):** `.agents/skills/api-be-fe-integration/SKILL.md`, `.agents/skills/bff-api-development/SKILL.md` — actionable playbook created or patched after non-trivial work (`references/workflow-skill-template.md`).
+- **Repo baseline (optional):** `.agents/skills/<repo-slug>/SKILL.md` — slim cross-cutting invariants and commands (`references/project-skill-template.md`).
+- **Cross-project global skill (explicit opt-in only):** `~/.agents/skills/<topic-slug>/SKILL.md` when you explicitly want a workflow reused across multiple repos.
 
 ## Triggering Updates in Target Projects
 
-Skills are passive until invoked. Add this short rule to a target repo's `AGENTS.md` (and `CLAUDE.md` if used) so every harness knows when to maintain project memory:
+Skills are passive until invoked. Add this short rule to a target repo's `AGENTS.md` (and `CLAUDE.md` if used) so every harness knows when to extract or refine skills:
 
 ```markdown
 ## Project Memory
-After completing a milestone, architecture change, or repeated correction, use the `project-memory` skill to create, update, or prune `.agents/skills/<project-slug>/SKILL.md` and show `git diff` for review.
+After solving a non-trivial workflow, integration, or repeated correction, use the `project-memory` skill to create, patch, or prune the relevant `.agents/skills/<topic-slug>/SKILL.md` (or repo baseline) and show the status banner and diff for review.
 ```
 
 ## Status Output
@@ -58,9 +66,9 @@ After completing a milestone, architecture change, or repeated correction, use t
 Every harness using `project-memory` reports a consistent status line before its diff and summary:
 
 ```text
-Skill '<project-slug>' created! (.agents/skills/<project-slug>/SKILL.md)
-Self-improvement review: Skill '<project-slug>' patched (.agents/skills/<project-slug>/SKILL.md)
-Self-improvement review: Skill '<project-slug>' up to date (.agents/skills/<project-slug>/SKILL.md)
+Skill '<skill-slug>' created! (.agents/skills/<skill-slug>/SKILL.md)
+Self-improvement review: Skill '<skill-slug>' patched (.agents/skills/<skill-slug>/SKILL.md)
+Self-improvement review: Skill '<skill-slug>' up to date (.agents/skills/<skill-slug>/SKILL.md)
 ```
 
 ## Validation & Tests

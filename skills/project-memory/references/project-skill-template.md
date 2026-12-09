@@ -5,7 +5,7 @@ description: Use when working on <project-name> (<repo-scope>).
 
 # <Project Name>
 
-<1-2 sentences: what this repository does, core tech stack, and hard scope boundaries (e.g., FE-only, monorepo, external API constraints).>
+<1-2 sentences: what this repository does, core tech stack, and hard scope boundaries (e.g., FE-only, monorepo, external API constraints). Keep this file focused on cross-cutting repo invariants; extract recurring workflows into dedicated topic skills (`../<topic-slug>/SKILL.md`).>
 
 ## Code Map
 
