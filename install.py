@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+"""Cross-OS machine-level installer for project-memory (Linux, macOS, Windows)."""
+
+from __future__ import annotations
+
+import argparse
+import shutil
+import sys
+from pathlib import Path
+
+SKILL_NAME = "project-memory"
+REPO_DIR = Path(__file__).resolve().parent
+SRC_DIR = REPO_DIR / "skills" / SKILL_NAME
+SCRIPTS_DIR = SRC_DIR / "scripts"
+
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from _links import (  # noqa: E402
+    create_dir_link,
+    is_dangling_link,
+    is_link_or_junction,
+    link_matches_target,
+    read_link_target,
+    remove_link_safely,
+)
+from validate import parse_frontmatter  # noqa: E402
+
+ALL_TARGET_NAMES = ("antigravity", "claude", "hermes", "agents")
+
+
+def read_bundled_version() -> str:
+    skill_md = SRC_DIR / "SKILL.md"
+    if not skill_md.is_file():
+        return "unknown"
+    text = skill_md.read_text(encoding="utf-8", errors="replace")
+    if not text.startswith("---"):
+        return "unknown"
+    parts = text.split("---", 2)
+    if len(parts) < 3:
+        return "unknown"
+    fields, _ = parse_frontmatter(parts[1])
+    return fields.get("version", "unknown") or "unknown"
+
+
+def target_dest(name: str, home: Path) -> Path:
+    mapping = {
+        "antigravity": home / ".gemini" / "config" / "skills" / SKILL_NAME,
+        "claude": home / ".claude" / "skills" / SKILL_NAME,
+        "hermes": home / ".hermes" / "skills" / SKILL_NAME,
+        "agents": home / ".agents" / "skills" / SKILL_NAME,
+    }
+    if name not in mapping:
+        raise ValueError(f"unknown target {name!r} (expected: {', '.join(ALL_TARGET_NAMES)})")
+    return mapping[name]
+
+
+def detect_targets(home: Path) -> list[str]:
+    targets: list[str] = []
+    if (home / ".gemini" / "config").is_dir():
+        targets.append("antigravity")
+    if (home / ".claude").is_dir():
+        targets.append("claude")
+    if (home / ".hermes").is_dir():
+        targets.append("hermes")
+    targets.append("agents")
+    return targets
+
+
+def is_copied_project_memory(dest: Path) -> bool:
+    skill_md = dest / "SKILL.md"
+    if not skill_md.is_file():
+        return False
+    text = skill_md.read_text(encoding="utf-8", errors="replace")
+    if not text.startswith("---"):
+        return False
+    parts = text.split("---", 2)
+    if len(parts) < 3:
+        return False
+    fields, _ = parse_frontmatter(parts[1])
+    return fields.get("name") == SKILL_NAME
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Install or uninstall the project-memory skill across AI harnesses (Linux, macOS, Windows)."
+    )
+    parser.add_argument(
+        "--target",
+        help="Comma-separated subset of targets: antigravity,claude,hermes,agents",
+    )
+    parser.add_argument(
+        "--all",
+        action="store_true",
+        help="Install into all supported harnesses (creates missing parent dirs).",
+    )
+    parser.add_argument(
+        "--copy",
+        action="store_true",
+        help="Copy skill files instead of creating a symlink/junction (fallback for non-NTFS drives).",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview planned changes without modifying disk.",
+    )
+    parser.add_argument(
+        "--uninstall",
+        action="store_true",
+        help="Remove symlinks/junctions pointing to this repository.",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="With --uninstall, also remove standalone copied project-memory directories.",
+    )
+    parser.add_argument(
+        "--version",
+        action="store_true",
+        help="Print bundled project-memory version and exit.",
+    )
+    args = parser.parse_args(argv)
+
+    if args.version:
+        print(f"{SKILL_NAME} {read_bundled_version()}")
+        return 0
+
+    if not (SRC_DIR / "SKILL.md").is_file():
+        print(f"ERROR: source skill not found at {SRC_DIR / 'SKILL.md'}", file=sys.stderr)
+        return 1
+
+    home = Path.home()
+    if args.target:
+        targets = [t.strip() for t in args.target.split(",")]
+    elif args.all or args.uninstall:
+        targets = list(ALL_TARGET_NAMES)
+    else:
+        targets = detect_targets(home)
+
+    status = 0
+    for name in targets:
+        try:
+            dest = target_dest(name, home)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+
+        if args.uninstall:
+            if is_link_or_junction(dest):
+                if link_matches_target(dest, SRC_DIR) or (
+                    is_dangling_link(dest) and read_link_target(dest) == str(SRC_DIR)
+                ):
+                    if args.dry_run:
+                        print(f"[dry-run] remove link {dest}")
+                    else:
+                        remove_link_safely(dest)
+                        print(f"REMOVED  [{name}] {dest}")
+                else:
+                    print(f"SKIP     [{name}] {dest} points elsewhere ({read_link_target(dest)})")
+            elif dest.exists():
+                if args.force and dest.is_dir() and is_copied_project_memory(dest):
+                    if args.dry_run:
+                        print(f"[dry-run] rm -rf {dest}")
+                    else:
+                        shutil.rmtree(dest)
+                        print(f"REMOVED  [{name}] {dest} (copied dir)")
+                else:
+                    hint = " (pass --force to remove copied skill)" if is_copied_project_memory(dest) else ""
+                    print(f"SKIP     [{name}] {dest} is not a link (left untouched){hint}")
+            else:
+                print(f"SKIP     [{name}] {dest} not installed")
+            continue
+
+        if is_link_or_junction(dest):
+            if link_matches_target(dest, SRC_DIR):
+                print(f"OK       [{name}] already linked: {dest} -> {SRC_DIR}")
+            else:
+                print(
+                    f"ERROR    [{name}] {dest} already links to {read_link_target(dest)} (refusing to overwrite)",
+                    file=sys.stderr,
+                )
+                status = 1
+        elif dest.exists():
+            print(
+                f"ERROR    [{name}] {dest} exists and is not a link (refusing to overwrite)",
+                file=sys.stderr,
+            )
+            status = 1
+        elif args.dry_run:
+            mode = "copy" if args.copy else "link"
+            print(f"[dry-run] {mode} {SRC_DIR} -> {dest}")
+        elif args.copy:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(SRC_DIR, dest)
+            print(f"COPIED   [{name}] {dest} <- {SRC_DIR}")
+        else:
+            try:
+                mode = create_dir_link(dest, SRC_DIR)
+            except OSError as exc:
+                print(f"ERROR    [{name}] {exc} (retry with --copy)", file=sys.stderr)
+                status = 1
+            else:
+                label = "COPIED (UNC fallback)" if mode == "copy" else f"LINKED ({mode})"
+                print(f"{label:8s} [{name}] {dest} -> {SRC_DIR}")
+
+    return status
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

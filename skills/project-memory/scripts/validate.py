@@ -16,6 +16,11 @@ FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 INLINE_COMMENT_RE = re.compile(r"\s+#.*$")
 COMMIT_REF_RE = re.compile(r"(?i)\b(?:commit|rev|sha)\s+`?([0-9a-f]{7,40})`?\b")
 FULL_SHA_RE = re.compile(r"(?<![0-9a-fA-F/_-])([0-9a-f]{40})(?![0-9a-fA-F/_-])")
+EMPTY_PATH_SEG_RE = re.compile(r"(?<=[A-Za-z0-9_.-])//(?=[A-Za-z0-9_.-])")
+EMPTY_BACKTICKS_RE = re.compile(r"(?<!`)``(?!`)")
+EMPTY_BANNER_RE = re.compile(r"\bSkill\s+''")
+URL_RE = re.compile(r"https?://\S+")
+INCIDENT_REF_RE = re.compile(r"(?i)(?:\b(?:pr|issue)\s*#\d+\b|(?<![A-Za-z0-9_/#`])#\d{1,5}(?![0-9a-fA-F]))")
 LOCAL_PATH_PATTERNS = (
     re.compile(r"(?<![\w.-])/(?:home|Users)/[^\s`\"')>]+"),
     re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:\\[^\s`\"')>]+"),
@@ -27,6 +32,9 @@ MAX_NAME_CHARS = 64
 MAX_DESC_CHARS = 1024
 HERMES_DESC_CHARS = 60
 MAX_RECOMMENDED_BODY_LINES = 200
+MAX_RECOMMENDED_BODY_CHARS = 24_000
+MAX_RECOMMENDED_REFERENCES = 60
+INCIDENT_LOG_THRESHOLD = 5
 
 
 def parse_quoted_scalar(quote: str, text: str) -> tuple[str | None, bool]:
@@ -218,6 +226,10 @@ def validate_skill(path: Path, strict_hermes: bool = False) -> tuple[list[str], 
             warnings.append(
                 f"Body has {len(body_lines)} lines (recommended <= {MAX_RECOMMENDED_BODY_LINES}; offload detail to references/)."
             )
+        if len(body) > MAX_RECOMMENDED_BODY_CHARS:
+            warnings.append(
+                f"Body is {len(body)} chars (oversized-body: recommended <= {MAX_RECOMMENDED_BODY_CHARS}; offload detail to references/)."
+            )
 
     for lineno, line in enumerate(content.splitlines(), start=1):
         for pat in LOCAL_PATH_PATTERNS:
@@ -227,7 +239,24 @@ def validate_skill(path: Path, strict_hermes: bool = False) -> tuple[list[str], 
                 break
 
     skill_dir = skill_file.resolve().parent
+    refs_dir = skill_dir / "references"
+    if refs_dir.is_dir():
+        ref_count = sum(1 for p in refs_dir.rglob("*") if p.is_file())
+        if ref_count > MAX_RECOMMENDED_REFERENCES:
+            warnings.append(
+                f"references/ contains {ref_count} files (references-sprawl: recommended <= {MAX_RECOMMENDED_REFERENCES})."
+            )
+
+    incident_refs: set[str] = set()
     for lineno, line in iter_non_fenced_lines(body, start_lineno=body_start_lineno):
+        line_no_urls = URL_RE.sub("", line)
+        if EMPTY_PATH_SEG_RE.search(line_no_urls):
+            errors.append(f"Line {lineno}: empty path segment '//' detected (possible stripped <placeholder>).")
+        if len(EMPTY_BACKTICKS_RE.findall(line)) == 1:
+            errors.append(f"Line {lineno}: empty inline backticks detected (possible stripped <placeholder>).")
+        if EMPTY_BANNER_RE.search(line):
+            errors.append(f"Line {lineno}: empty Skill '' banner detected (possible stripped <placeholder>).")
+
         for pat in (COMMIT_REF_RE, FULL_SHA_RE):
             m = pat.search(line)
             if m and looks_like_git_sha(m.group(1)):
@@ -237,6 +266,8 @@ def validate_skill(path: Path, strict_hermes: bool = False) -> tuple[list[str], 
                 break
 
         clean_line = re.sub(r"`[^`]*`", "", line)
+        for inc in INCIDENT_REF_RE.finditer(URL_RE.sub("", clean_line)):
+            incident_refs.add(inc.group(0).lower().replace(" ", ""))
         for match in LINK_RE.finditer(clean_line):
             raw_target = match.group(1).strip()
             if raw_target.startswith("<") and ">" in raw_target:
@@ -252,6 +283,11 @@ def validate_skill(path: Path, strict_hermes: bool = False) -> tuple[list[str], 
                 continue
             if not (skill_dir / rel_path).exists():
                 errors.append(f"Broken relative link: {target!r} (expected at {skill_dir / rel_path}).")
+
+    if len(incident_refs) >= INCIDENT_LOG_THRESHOLD:
+        warnings.append(
+            f"Body cites {len(incident_refs)} PR/issue references (incident-log-shape: keep durable rules, not changelog logs)."
+        )
 
     return errors, warnings
 

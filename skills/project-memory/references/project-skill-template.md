@@ -7,6 +7,13 @@ description: Use when working on <project-name> (<repo-scope>).
 
 <1-2 sentences: what this repository does, core tech stack, and hard scope boundaries (e.g., FE-only, monorepo, external API constraints). Keep this file focused on cross-cutting repo invariants; extract recurring workflows into dedicated topic skills (`../<topic-slug>/SKILL.md`).>
 
+## Project Goals & Feature Architecture
+
+High-level objectives and technical boundaries per major feature area (verified against current code, citing authoritative PRDs/ADRs when present):
+- **Core goal:** <what the product delivers and its primary boundary>
+- **<Feature / Subsystem A>:** <architectural approach, entry point, and contract>
+- **<Feature / Subsystem B>:** <architectural approach, entry point, and contract>
+
 ## Code Map
 
 List only non-obvious entry points, module boundaries, or directories an agent would otherwise misplace changes into.

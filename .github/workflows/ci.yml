@@ -2,20 +2,34 @@ name: CI
 
 on:
   push:
-    branches: [main, sandbox]
+    branches: [v1, main, sandbox]
   pull_request:
 
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - name: Validate bundled SKILL.md (strict Hermes)
-        run: python3 skills/project-memory/scripts/validate.py --strict-hermes skills/project-memory/SKILL.md
+        run: python skills/project-memory/scripts/validate.py --strict-hermes skills/project-memory/SKILL.md
       - name: Run unit tests
-        run: python3 -m unittest discover -s tests -v
-      - name: Check install.sh syntax
-        run: bash -n install.sh
+        run: python -m unittest discover -s tests -v
+      - name: Cross-OS installer dry-run
+        run: python install.py --dry-run
+      - name: Smoke-test pm.py doctor
+        run: python skills/project-memory/scripts/pm.py doctor .
+      - name: Check install.sh wrapper (POSIX)
+        if: runner.os != 'Windows'
+        run: |
+          bash -n install.sh
+          bash install.sh --dry-run
+      - name: ShellCheck install.sh (Linux)
+        if: runner.os == 'Linux'
+        run: shellcheck install.sh
