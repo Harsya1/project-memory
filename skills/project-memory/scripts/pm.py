@@ -19,11 +19,20 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from _links import (  # noqa: E402
     create_dir_link,
+    detect_filesystem_type,
+    dir_matches_source,
     file_matches_source,
+    hermes_home_dir,
     is_dangling_link,
+    is_git_symlink_stub,
     is_link_or_junction,
+    is_non_portable_fs,
+    legacy_windows_hermes_home,
     link_matches_target,
+    portable_copy_reason,
     read_link_target,
+    remove_link_safely,
+    sync_dir_copy,
 )
 from validate import parse_frontmatter, validate_skill  # noqa: E402
 
@@ -50,23 +59,89 @@ def read_skill_version(skill_md: Path) -> str:
     return fields.get("version", "unknown") or "unknown"
 
 
+def _norm_path_key(path: Path) -> str:
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = path
+    return os.path.normcase(str(resolved))
+
+
 def discover_skills(repo: Path) -> tuple[list[Path], list[Path]]:
     skills_dir = repo / ".agents" / "skills"
     if not skills_dir.is_dir():
         return [], []
-    skills = sorted(p for p in skills_dir.glob("*/SKILL.md") if p.is_file())
+    skills: list[Path] = []
+    for entry in sorted(skills_dir.iterdir()):
+        if not entry.is_dir():
+            continue
+        try:
+            names = os.listdir(entry)
+        except OSError:
+            continue
+        if "SKILL.md" in names and (entry / "SKILL.md").is_file():
+            skills.append(entry / "SKILL.md")
     flat_md = sorted(p for p in skills_dir.glob("*.md") if p.is_file())
     return skills, flat_md
 
 
+def discover_wrong_case_skills(repo: Path) -> list[Path]:
+    """Detect skill.md / Skill.md casing mismatches invisible on case-sensitive Linux ext4."""
+    skills_dir = repo / ".agents" / "skills"
+    if not skills_dir.is_dir():
+        return []
+    mismatches: list[Path] = []
+    for entry in sorted(skills_dir.iterdir()):
+        if not entry.is_dir():
+            continue
+        try:
+            names = os.listdir(entry)
+        except OSError:
+            continue
+        if "SKILL.md" in names:
+            continue
+        for fname in sorted(names):
+            if fname.lower() == "skill.md" and (entry / fname).is_file():
+                mismatches.append(entry / fname)
+    return mismatches
+
+
+def is_managed_skill_copy(dest: Path, slug: str) -> bool:
+    if is_link_or_junction(dest) or not dest.is_dir():
+        return False
+    skill_md = dest / "SKILL.md"
+    if not skill_md.is_file():
+        return False
+    text = skill_md.read_text(encoding="utf-8", errors="replace")
+    if not text.startswith("---"):
+        return False
+    parts = text.split("---", 2)
+    if len(parts) < 3:
+        return False
+    fields, _ = parse_frontmatter(parts[1])
+    return fields.get("name") == slug
+
+
 def claude_link_state(repo: Path, slug: str, skill_dir: Path) -> str:
     dest = repo / ".claude" / "skills" / slug
+    rel_posix = f"../../.agents/skills/{slug}"
     if is_link_or_junction(dest):
         if is_dangling_link(dest):
             return f"conflict (dangling link to {read_link_target(dest)})"
         if link_matches_target(dest, skill_dir):
+            reason = portable_copy_reason(dest, skill_dir)
+            if reason:
+                return f"non-portable link on {reason} (run wire --copy)"
             return "linked"
         return f"conflict (points to {read_link_target(dest)})"
+    if is_git_symlink_stub(dest, rel_posix):
+        return "conflict (git symlink stub — run wire --copy or enable git core.symlinks)"
+    if dest.is_dir():
+        if dir_matches_source(dest, skill_dir):
+            return "synced (copy)"
+        if is_managed_skill_copy(dest, slug):
+            return "stale (copy differs from .agents/skills)"
+        return "conflict (not a link)"
     if dest.exists():
         return "conflict (not a link)"
     return "missing"
@@ -83,6 +158,9 @@ def gitignore_status(repo: Path) -> str:
     except FileNotFoundError:
         return "unknown (git not found)"
     if inside.returncode != 0:
+        stderr_lower = (inside.stderr or "").lower()
+        if "dubious ownership" in stderr_lower:
+            return f"unknown (git dubious ownership — run: git config --global --add safe.directory {repo})"
         return "not-a-git-repo"
     chk = subprocess.run(
         ["git", "-C", str(repo), "check-ignore", "-q", ".agents/skills"],
@@ -97,11 +175,99 @@ def gitignore_status(repo: Path) -> str:
     return "unknown"
 
 
+def find_git_root_dir(start: Path) -> Path | None:
+    """Nearest ancestor containing .git (dir or file), excluding user home (matches Hermes)."""
+    try:
+        cur = start.resolve()
+        home = Path.home().resolve()
+    except OSError:
+        return None
+    for _ in range(64):
+        if (cur / ".git").exists():
+            return None if _norm_path_key(cur) == _norm_path_key(home) else cur
+        if cur.parent == cur:
+            return None
+        cur = cur.parent
+    return None
+
+
 def agents_md_has_trigger(repo: Path) -> bool:
     agents_md = repo / "AGENTS.md"
     if not agents_md.is_file():
         return False
     return SKILL_NAME in agents_md.read_text(encoding="utf-8", errors="replace")
+
+
+def _parse_yaml_path_scalar(raw: str) -> str:
+    """Decode a YAML path scalar, preserving Windows backslashes in double-quoted strings."""
+    s = raw.strip()
+    if not s:
+        return ""
+    if s[0] == '"':
+        out: list[str] = []
+        i = 1
+        while i < len(s):
+            ch = s[i]
+            if ch == "\\" and i + 1 < len(s):
+                nxt = s[i + 1]
+                out.append("\n" if nxt == "n" else "\t" if nxt == "t" else nxt)
+                i += 2
+                continue
+            if ch == '"':
+                return "".join(out).strip()
+            out.append(ch)
+            i += 1
+        return "".join(out).strip()
+    if s[0] == "'":
+        out_sq: list[str] = []
+        i = 1
+        while i < len(s):
+            if s[i] == "'":
+                if i + 1 < len(s) and s[i + 1] == "'":
+                    out_sq.append("'")
+                    i += 2
+                    continue
+                return "".join(out_sq).strip()
+            out_sq.append(s[i])
+            i += 1
+        return "".join(out_sq).strip()
+    return re.sub(r"\s+#.*$", "", s).strip()
+
+
+def _split_inline_yaml_list(inner: str) -> list[str]:
+    items: list[str] = []
+    cur: list[str] = []
+    quote: str | None = None
+    i = 0
+    while i < len(inner):
+        ch = inner[i]
+        if quote == '"' and ch == "\\" and i + 1 < len(inner):
+            cur.append(ch)
+            cur.append(inner[i + 1])
+            i += 2
+            continue
+        if quote:
+            cur.append(ch)
+            if ch == quote:
+                if quote == "'" and i + 1 < len(inner) and inner[i + 1] == "'":
+                    cur.append("'")
+                    i += 2
+                    continue
+                quote = None
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            cur.append(ch)
+        elif ch == ",":
+            items.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    if cur:
+        items.append("".join(cur))
+    return items
 
 
 def parse_hermes_trusted_dirs(config_text: str) -> list[Path]:
@@ -119,10 +285,10 @@ def parse_hermes_trusted_dirs(config_text: str) -> list[Path]:
         if rest.startswith("[") and rest.endswith("]"):
             inner = rest[1:-1].strip()
             if inner:
-                for raw in inner.split(","):
-                    cleaned = raw.strip().strip("\"'")
+                for raw in _split_inline_yaml_list(inner):
+                    cleaned = _parse_yaml_path_scalar(raw)
                     if cleaned:
-                        paths.append(Path(os.path.expanduser(cleaned)).resolve())
+                        paths.append(Path(os.path.expanduser(os.path.expandvars(cleaned))).resolve())
             i += 1
             continue
         i += 1
@@ -139,9 +305,9 @@ def parse_hermes_trusted_dirs(config_text: str) -> list[Path]:
                 break
             item_m = re.match(r"^\s*-\s*(.+)$", raw_line)
             if item_m:
-                val = re.sub(r"\s+#.*$", "", item_m.group(1)).strip().strip("\"'")
+                val = _parse_yaml_path_scalar(item_m.group(1))
                 if val:
-                    paths.append(Path(os.path.expanduser(val)).resolve())
+                    paths.append(Path(os.path.expanduser(os.path.expandvars(val))).resolve())
             else:
                 break
             i += 1
@@ -169,20 +335,26 @@ def parse_hermes_write_approval(config_text: str) -> bool:
 
 def hermes_trust_status(repo: Path) -> str:
     home = Path.home()
-    hermes_dir = home / ".hermes"
+    hermes_dir = hermes_home_dir(home)
     hermes_bin = shutil.which("hermes")
     if hermes_bin is None and not hermes_dir.is_dir():
         return "n/a (hermes not installed)"
     config_file = hermes_dir / "config.yaml"
     if not config_file.is_file():
-        return f"unknown (config.yaml not found; run: hermes skills trust {repo})"
+        return f"unknown (config.yaml not found at {config_file}; run: hermes skills trust {repo})"
     try:
         trusted = parse_hermes_trusted_dirs(config_file.read_text(encoding="utf-8", errors="replace"))
     except OSError:
         return f"unknown (config.yaml unreadable; run: hermes skills trust {repo})"
-    if repo.resolve() in trusted:
+    trusted_keys = {_norm_path_key(p) for p in trusted}
+    candidates = [_norm_path_key(repo)]
+    git_root = find_git_root_dir(repo)
+    if git_root is not None:
+        candidates.append(_norm_path_key(git_root))
+    if any(c in trusted_keys for c in candidates):
         return "trusted"
-    return f"missing (run: hermes skills trust {repo})"
+    trust_target = git_root if git_root is not None else repo
+    return f"missing (run on this OS: hermes skills trust {trust_target})"
 
 
 def git_run(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -206,17 +378,31 @@ def detect_skill_git_root(skill_dir: Path) -> Path | None:
 
 def cmd_status(repo: Path) -> int:
     skills, flat_md = discover_skills(repo)
+    wrong_case = discover_wrong_case_skills(repo)
     failed = False
+    ht = hermes_trust_status(repo)
+    fs_type = detect_filesystem_type(repo)
 
     print(f"Repo: {repo}")
+    if fs_type:
+        fs_note = " (cross-OS/non-portable for symlinks; copy mode recommended)" if is_non_portable_fs(fs_type) else ""
+        print(f"Filesystem: {fs_type}{fs_note}")
     print(f"Git visibility: {gitignore_status(repo)}")
     print(f"AGENTS.md trigger: {'present' if agents_md_has_trigger(repo) else 'missing'}")
-    print(f"Hermes trust: {hermes_trust_status(repo)}")
+    print(f"Hermes trust: {ht}")
+    if not ht.startswith("n/a") and find_git_root_dir(repo) is None:
+        print("NOTE  [hermes] no .git found — Hermes only auto-discovers project skills inside a git repo.")
 
     for stray in flat_md:
         failed = True
         print(
             f"ERROR stray flat file: {stray.relative_to(repo)} (move to <skill-slug>/SKILL.md)",
+            file=sys.stderr,
+        )
+    for bad_case in wrong_case:
+        failed = True
+        print(
+            f"ERROR wrong-case skill file: {bad_case.relative_to(repo)} (rename to exact 'SKILL.md' for Linux/ext4)",
             file=sys.stderr,
         )
 
@@ -243,7 +429,14 @@ def cmd_status(repo: Path) -> int:
     return 1 if failed else 0
 
 
-def cmd_wire(repo: Path, dry_run: bool, skip_claude: bool, skip_agents_md: bool, trust_hermes: bool) -> int:
+def cmd_wire(
+    repo: Path,
+    dry_run: bool,
+    skip_claude: bool,
+    skip_agents_md: bool,
+    trust_hermes: bool,
+    copy_mode: bool = False,
+) -> int:
     skills, _ = discover_skills(repo)
     status = 0
 
@@ -256,21 +449,58 @@ def cmd_wire(repo: Path, dry_run: bool, skip_claude: bool, skip_agents_md: bool,
             dest = repo / ".claude" / "skills" / slug
             rel_target = os.path.join("..", "..", ".agents", "skills", slug)
             state = claude_link_state(repo, slug, skill_dir)
-            if state == "linked":
+            if state == "linked" and not copy_mode:
                 print(f"OK    [claude] already linked: .claude/skills/{slug}")
+            elif state == "linked" and copy_mode:
+                if dry_run:
+                    print(f"[dry-run] convert link to portable copy: .claude/skills/{slug} <- .agents/skills/{slug}")
+                else:
+                    remove_link_safely(dest)
+                    sync_dir_copy(dest, skill_dir)
+                    print(f"COPIED (portable copy) [claude] .claude/skills/{slug} <- .agents/skills/{slug}")
+            elif state == "synced (copy)":
+                print(f"OK    [claude] already synced (copy): .claude/skills/{slug}")
+            elif state.startswith("stale (copy"):
+                if dry_run:
+                    print(f"[dry-run] sync stale copy .claude/skills/{slug} <- .agents/skills/{slug}")
+                else:
+                    sync_dir_copy(dest, skill_dir)
+                    print(f"SYNCED [claude] .claude/skills/{slug} <- .agents/skills/{slug} (copy)")
+            elif state.startswith("non-portable link"):
+                if dry_run:
+                    print(f"[dry-run] replace non-portable link with copy: .claude/skills/{slug} <- .agents/skills/{slug}")
+                else:
+                    remove_link_safely(dest)
+                    sync_dir_copy(dest, skill_dir)
+                    print(f"COPIED (portable replacement) [claude] .claude/skills/{slug} <- .agents/skills/{slug}")
+            elif state.startswith("conflict (git symlink stub") and copy_mode:
+                if dry_run:
+                    print(f"[dry-run] replace git symlink stub with copy: .claude/skills/{slug} <- .agents/skills/{slug}")
+                else:
+                    dest.unlink()
+                    sync_dir_copy(dest, skill_dir)
+                    print(f"COPIED (replaced git stub) [claude] .claude/skills/{slug} <- .agents/skills/{slug}")
             elif state.startswith("conflict"):
                 print(f"ERROR [claude] .claude/skills/{slug}: {state} (refusing to overwrite)", file=sys.stderr)
                 status = 1
             elif dry_run:
-                print(f"[dry-run] link .claude/skills/{slug} -> {rel_target}")
+                reason = "portable copy" if copy_mode else portable_copy_reason(dest, skill_dir)
+                if reason:
+                    print(f"[dry-run] copy ({reason}) .agents/skills/{slug} -> .claude/skills/{slug}")
+                else:
+                    print(f"[dry-run] link .claude/skills/{slug} -> {rel_target}")
             else:
+                reason = None if copy_mode else portable_copy_reason(dest, skill_dir)
                 try:
-                    mode = create_dir_link(dest, skill_dir, link_target_str=rel_target)
+                    mode = create_dir_link(dest, skill_dir, link_target_str=rel_target, force_copy=copy_mode)
                 except OSError as exc:
                     print(f"ERROR [claude] .claude/skills/{slug}: {exc}", file=sys.stderr)
                     status = 1
                 else:
-                    label = "COPIED (UNC fallback)" if mode == "copy" else f"LINKED ({mode})"
+                    if mode == "copy":
+                        label = "COPIED (portable copy)" if copy_mode else f"COPIED ({reason or 'portable'} fallback)"
+                    else:
+                        label = f"LINKED ({mode})"
                     print(f"{label} [claude] .claude/skills/{slug} -> {rel_target}")
 
     if not skip_agents_md:
@@ -377,11 +607,12 @@ def cmd_doctor(repo: Path | None) -> int:
 
     print("\n=== Global Harness Links ===")
     home = Path.home()
+    hermes_dir = hermes_home_dir(home)
     oc_dir = opencode_config_dir(home)
     harness_paths = [
         ("antigravity", home / ".gemini" / "config" / "skills" / SKILL_NAME),
         ("claude", home / ".claude" / "skills" / SKILL_NAME),
-        ("hermes", home / ".hermes" / "skills" / SKILL_NAME),
+        ("hermes", hermes_dir / "skills" / SKILL_NAME),
         ("opencode", oc_dir / "skills" / SKILL_NAME),
         ("agents", home / ".agents" / "skills" / SKILL_NAME),
     ]
@@ -399,16 +630,27 @@ def cmd_doctor(repo: Path | None) -> int:
         elif dest.is_dir():
             installed_any = True
             copied_ver = read_skill_version(dest / "SKILL.md")
-            if copied_ver == version:
+            if copied_ver == version and dir_matches_source(dest, SKILL_DIR):
                 report("PASS", f"[{label}] standalone copy (v{copied_ver}): {dest}")
+            elif copied_ver == version:
+                report("WARN", f"[{label}] standalone copy differs from bundled source (v{copied_ver}): {dest}")
             else:
                 report("WARN", f"[{label}] stale copy (v{copied_ver} vs bundled v{version}): {dest}")
     if not installed_any:
         report("WARN", "No global harness installations found (run install.py or npx skills add)")
 
-    hermes_dest = home / ".hermes" / "skills" / SKILL_NAME
+    legacy_hermes = legacy_windows_hermes_home(home)
+    if legacy_hermes is not None:
+        legacy_skill = legacy_hermes / "skills" / SKILL_NAME
+        if is_link_or_junction(legacy_skill) or legacy_skill.exists():
+            report(
+                "WARN",
+                f"[hermes] legacy Windows install at {legacy_skill}; native Windows Hermes reads {hermes_dir / 'skills' / SKILL_NAME}",
+            )
+
+    hermes_dest = hermes_dir / "skills" / SKILL_NAME
     if is_link_or_junction(hermes_dest) or hermes_dest.is_dir():
-        hermes_cfg = home / ".hermes" / "config.yaml"
+        hermes_cfg = hermes_dir / "config.yaml"
         if hermes_cfg.is_file() and parse_hermes_write_approval(
             hermes_cfg.read_text(encoding="utf-8", errors="replace")
         ):
@@ -416,7 +658,7 @@ def cmd_doctor(repo: Path | None) -> int:
         else:
             report(
                 "WARN",
-                "Hermes skills.write_approval is not enabled (set skills.write_approval: true in ~/.hermes/config.yaml to guard global skills)",
+                f"Hermes skills.write_approval is not enabled (set skills.write_approval: true in {hermes_cfg} to guard global skills)",
             )
 
     oc_cmd = oc_dir / "commands" / f"{SKILL_NAME}.md"
@@ -445,9 +687,21 @@ def cmd_doctor(repo: Path | None) -> int:
 
     if repo is not None:
         print(f"\n=== Target Repository ({repo}) ===")
+        fs_type = detect_filesystem_type(repo)
+        if fs_type:
+            if is_non_portable_fs(fs_type):
+                report("INFO", f"Filesystem: {fs_type} (cross-OS/non-portable for symlinks; copy mode auto-enabled)")
+            else:
+                report("INFO", f"Filesystem: {fs_type}")
         skills, flat_md = discover_skills(repo)
+        wrong_case = discover_wrong_case_skills(repo)
         for stray in flat_md:
             report("FAIL", f"Stray flat file: {stray.relative_to(repo)} (must use <skill-slug>/SKILL.md)")
+        for bad_case in wrong_case:
+            report(
+                "FAIL",
+                f"Wrong-case skill file: {bad_case.relative_to(repo)} (rename to exact 'SKILL.md' for Linux/ext4 portability)",
+            )
         if not skills:
             report("INFO", "No skills in .agents/skills/ (run /project-memory init)")
         for sf in skills:
@@ -463,6 +717,12 @@ def cmd_doctor(repo: Path | None) -> int:
             c_state = claude_link_state(repo, slug, sf.parent)
             if c_state == "linked":
                 report("PASS", f"Claude link '.claude/skills/{slug}' healthy")
+            elif c_state == "synced (copy)":
+                report("PASS", f"Claude mirror '.claude/skills/{slug}' synced (copy)")
+            elif c_state.startswith("stale (copy"):
+                report("WARN", f"Claude mirror '.claude/skills/{slug}': {c_state} (run /project-memory wire)")
+            elif c_state.startswith("non-portable link"):
+                report("WARN", f"Claude link '.claude/skills/{slug}': {c_state}")
             elif c_state.startswith("conflict"):
                 report("FAIL", f"Claude link '.claude/skills/{slug}': {c_state}")
             elif (repo / ".claude").is_dir():
@@ -480,6 +740,8 @@ def cmd_doctor(repo: Path | None) -> int:
             report("INFO", f"Hermes trust: {ht}")
         else:
             report("WARN", f"Hermes trust: {ht}")
+        if not ht.startswith("n/a") and find_git_root_dir(repo) is None:
+            report("WARN", "No .git directory found (Hermes only auto-discovers project skills inside a git repo)")
 
         report("INFO", f"Git visibility: {gitignore_status(repo)}")
 
@@ -569,9 +831,10 @@ def main(argv: list[str] | None = None) -> int:
     p_status = sub.add_parser("status", help="List and validate in-repo skills and wiring status.")
     p_status.add_argument("repo", nargs="?", default=".", help="Target repository path (default: current dir).")
 
-    p_wire = sub.add_parser("wire", help="Safely wire .claude/skills links and AGENTS.md trigger.")
+    p_wire = sub.add_parser("wire", help="Safely wire .claude/skills links (or portable copies) and AGENTS.md trigger.")
     p_wire.add_argument("repo", nargs="?", default=".", help="Target repository path (default: current dir).")
     p_wire.add_argument("--dry-run", action="store_true", help="Preview changes without modifying disk.")
+    p_wire.add_argument("--copy", action="store_true", help="Copy skills into .claude/skills/ instead of symlinks/junctions (for dual-boot shared NTFS).")
     p_wire.add_argument("--skip-claude", action="store_true", help="Skip creating .claude/skills links.")
     p_wire.add_argument("--skip-agents-md", action="store_true", help="Skip creating/updating AGENTS.md.")
     p_wire.add_argument("--trust-hermes", action="store_true", help="Explicitly run 'hermes skills trust <repo>'.")
@@ -612,6 +875,7 @@ def main(argv: list[str] | None = None) -> int:
         skip_claude=args.skip_claude,
         skip_agents_md=args.skip_agents_md,
         trust_hermes=args.trust_hermes,
+        copy_mode=args.copy,
     )
 
 
