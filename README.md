@@ -85,7 +85,8 @@ Invoke directly as `/project-memory <subcommand>` in Antigravity, Claude Code, H
 | `/project-memory save [topic]` *(default)* | Extract or patch a procedural workflow skill at `.agents/skills/<topic-slug>/SKILL.md` (or `~/.agents/skills/<topic-slug>/SKILL.md` on explicit global request). |
 | `/project-memory audit [skill]` | Verify all `.agents/skills/*/SKILL.md` (or a named skill) against disk, fix drift, and prune fixed pitfalls. |
 | `/project-memory status` | Read-only inventory, line counts, strict validation, `.claude/skills` links, Hermes project trust, `AGENTS.md` trigger, and `.gitignore` check (`scripts/pm.py status`). |
-| `/project-memory wire` | Safely create `.claude/skills/<slug>` links (auto-copy on cross-OS/non-POSIX filesystems, or `--copy` for dual-boot shared NTFS), append the `AGENTS.md` trigger snippet, and advise on per-OS `hermes skills trust` (`--trust-hermes` to run it). |
+| `/project-memory wire` | Safely create `.claude/skills/<slug>` links (auto-copy on cross-OS/non-POSIX filesystems, or `--copy` for dual-boot shared NTFS), append the conditional `AGENTS.md` trigger, opt-in wire `Stop` hooks (`--hooks [antigravity,claude]`), and advise on per-OS `hermes skills trust` (`--trust-hermes` to run it). |
+| `/project-memory drift` | Detect source changes since the last skill review (`scripts/pm.py drift`), mark reviewed (`--mark`), or run Git-history CI drift checks (`--ci`, optional `--fail-on-drift`). |
 | `/project-memory doctor` | Full `HEALTHY` / `UNHEALTHY` diagnostic across Python/git runtime, global harness links, Hermes `write_approval`, and target repo skills (`scripts/pm.py doctor`). |
 | `/project-memory update` | Check (`--check`) or apply fast-forward updates (`v<old> -> v<new>`) for git installs, or print the exact upgrade command for standalone installs (`scripts/pm.py update`). |
 
@@ -99,12 +100,40 @@ Every skill uses the standard `<skill-slug>/SKILL.md` folder layout (never flat 
 
 ## Triggering Updates in Target Projects
 
-Skills are passive until invoked. Add this short rule to a target repo's `AGENTS.md` (and `CLAUDE.md` if used) so every harness knows when to extract or refine skills:
+Skills are passive until invoked. Add this conditional Definition-of-Done rule to a target repo's `AGENTS.md` (and `CLAUDE.md` if used) so every harness knows when to extract or refine skills:
 
 ```markdown
 ## Project Memory
-After solving a non-trivial workflow, integration, or repeated correction, use the `project-memory` skill to create, patch, or prune the relevant `.agents/skills/<topic-slug>/SKILL.md` (or repo baseline) and show the status banner and diff for review.
+
+Before reporting a task complete after modifying 2+ source files or resolving a non-trivial workflow, integration, or repeated debugging trap: run `/project-memory save` (or `/project-memory audit`), show the `project-memory:` status banner and diff for review, and mark drift reviewed with `pm.py drift --mark`.
 ```
+
+## Deterministic Automation (Hooks, Hermes Cron & CI Drift Net)
+
+Instructions in `AGENTS.md` are probabilistic. For deterministic reminders (**deterministic drift detection → agent decides & verifies → human approves diff**):
+
+1. **Antigravity & Claude Code session-end `Stop` hooks (opt-in):**
+   ```bash
+   python3 skills/project-memory/scripts/pm.py wire /path/to/target-repo --hooks --dry-run
+   python3 skills/project-memory/scripts/pm.py wire /path/to/target-repo --hooks
+   ```
+   - Safely deep-merges `project-memory-drift` into `.agents/hooks.json` (Antigravity) and `hooks.Stop` into `.claude/settings.json` (Claude Code) without touching foreign keys, refusing corrupt JSON, and writing atomically.
+   - `pm.py hook` is strictly fail-open (`exit 0`, `{}`) with a 2-second time budget, loop guards (`stop_hook_active` / `continuationActive`), and automatic suppression when `.agents/skills/` was already updated in the working tree.
+   - State is stored outside the working tree in `<git-common-dir>/project-memory-state.json` (keyed by repo path so git worktrees stay isolated; no tracked `.last-audit` commit loop).
+
+2. **Hermes Agent scheduled repo audit & optional `pre_verify` hook:**
+   ```bash
+   hermes cron add --workdir /path/to/target-repo --schedule "0 18 * * 1-5" --message "Run /project-memory audit"
+   ```
+   For in-session nudges, Hermes shell hooks (`pre_verify` in `config.yaml`) can invoke `pm.py hook --harness hermes`.
+
+3. **CI drift net for target repos tracking `.agents/skills/`:**
+   Target repositories that commit `.agents/skills/` can add an advisory (or `--fail-on-drift`) CI step:
+   ```yaml
+   - name: Check project-memory skill drift
+     run: python3 ~/.agents/skills/project-memory/scripts/pm.py drift . --ci
+   ```
+   Repos where `.agents/skills/` is gitignored (including the `project-memory` distribution repo itself, which keeps `.agents/` ignored so `npx skills add` stays clean) exit `0` gracefully with `skills not tracked; CI drift n/a`.
 
 ## Status Output
 
@@ -154,7 +183,8 @@ python3 skills/project-memory/scripts/validate.py --strict-hermes skills/project
 python3 skills/project-memory/scripts/pm.py doctor /path/to/target-repo
 python3 skills/project-memory/scripts/pm.py update --check
 python3 skills/project-memory/scripts/pm.py status /path/to/target-repo
-python3 skills/project-memory/scripts/pm.py wire /path/to/target-repo --dry-run
+python3 skills/project-memory/scripts/pm.py drift /path/to/target-repo
+python3 skills/project-memory/scripts/pm.py wire /path/to/target-repo --hooks --dry-run
 python3 -m unittest discover -s tests -v
 bash -n install.sh
 ```

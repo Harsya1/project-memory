@@ -1,9 +1,9 @@
 ---
 name: project-memory
 description: Use when creating or updating workflow or project SKILL.md.
-version: 1.1.1
+version: 1.1.2
 author: Harsya1 (github.com/Harsya1)
-argument-hint: "[init|save|audit|status|wire|doctor|update] [target]"
+argument-hint: "[init|save|audit|status|wire|doctor|update|drift] [target]"
 license: MIT
 platforms: [linux, macos, windows]
 metadata:
@@ -27,7 +27,8 @@ Invoke as `/project-memory <subcommand>` (or `$project-memory` in Codex, or natu
 | `/project-memory save [topic]` *(default)* | Extract or patch a procedural workflow skill at `.agents/skills/<topic-slug>/SKILL.md` (or `~/.agents/skills/<topic-slug>/SKILL.md` only on explicit global request). |
 | `/project-memory audit [skill]` | Verify all `.agents/skills/*/SKILL.md` (or named skill) against disk, fix drift, prune fixed pitfalls, validate, and emit `patched` or `up to date`. |
 | `/project-memory status` | Run `python3 <skill-dir>/scripts/pm.py status` ([pm.py](./scripts/pm.py)): read-only inventory of skills, line counts, strict validation, Claude links, Hermes trust, `AGENTS.md` trigger, and gitignore status. |
-| `/project-memory wire` | Run `python3 <skill-dir>/scripts/pm.py wire --dry-run` (then apply on confirmation) to safely link `.claude/skills/<slug>` (auto-copy on non-POSIX/exFAT/shared mounts, or pass `--copy` on dual-boot shared NTFS), add the `AGENTS.md` trigger snippet, and advise on per-OS `hermes skills trust` (`--trust-hermes` to execute). |
+| `/project-memory wire` | Run `python3 <skill-dir>/scripts/pm.py wire --dry-run` (then apply on confirmation) to safely link `.claude/skills/<slug>` (auto-copy on non-POSIX/exFAT/shared mounts, or pass `--copy` on dual-boot shared NTFS), add the `AGENTS.md` trigger snippet, opt-in wire session-end hooks (`--hooks [antigravity,claude]`), and advise on per-OS `hermes skills trust` (`--trust-hermes` to execute). |
+| `/project-memory drift` | Run `python3 <skill-dir>/scripts/pm.py drift` ([pm.py](./scripts/pm.py)): detect source drift in the live working tree or since last audit (`--ci` for Git-history CI checks; `--mark` to record current state as reviewed). |
 | `/project-memory doctor` | Run `python3 <skill-dir>/scripts/pm.py doctor [repo]`: full `HEALTHY` / `UNHEALTHY` check across Python/git runtime, global harness links (including `%LOCALAPPDATA%\hermes` / `$HERMES_HOME` on Windows), Hermes `write_approval`, filesystem portability, filename casing, and target repo skills. |
 | `/project-memory update` | Run `python3 <skill-dir>/scripts/pm.py update --check` (then apply without `--check` on confirmation) to fast-forward a git install (`v<old> -> v<new>`) or show the upgrade command for standalone installs. |
 
@@ -118,9 +119,10 @@ Start the memory update report with the exact status line matching what happened
 - Audited against disk with no changes needed: `project-memory: Skill '<skill-slug>' up to date (<path>)`
 
 Follow the banner with `git diff` and a brief **Added / Updated / Pruned** summary. When the skill is untracked or gitignored (`git diff` is empty), show the exact changed or created lines directly and state its gitignored/untracked status.
+- Mark the current repository state as reviewed so session-end hooks clear drift: `python3 <skill-dir>/scripts/pm.py drift --mark` (run this after `created!`, `patched`, `up to date`, or after confirming a task has no reusable skill changes).
 - Do NOT auto-commit or push unless the user explicitly asks.
 - Note that most harnesses load skill indexes at session start, so a newly created skill appears in the next fresh session.
-- Completion criterion: exact status banner emitted and user has a visible diff/summary to approve, even when `.agents/` is gitignored.
+- Completion criterion: exact status banner emitted, `pm.py drift --mark` executed, and user has a visible diff/summary to approve, even when `.agents/` is gitignored.
 
 ## Anti-Drift Invariants
 

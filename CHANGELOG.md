@@ -4,13 +4,20 @@ All notable changes to `project-memory` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.1.2] - 2026-12-10
 
 ### Added
+- Deterministic drift detection (`pm.py drift`, `--mark`, `--ci`, `--fail-on-drift`, `--json`) via new stdlib module `skills/project-memory/scripts/_drift.py`: live working-tree + worktree-safe `<git-common-dir>/project-memory-state.json` tracking, smart suppression when `.agents/skills/` is already updated, and Git-history CI baseline (`git log -1 -- .agents/skills/`) with graceful exit on untracked skills.
+- Multi-harness fail-open lifecycle hook adapter (`pm.py hook --harness auto|antigravity|claude|hermes`) with stdin dialect sniffing, `stop_hook_active` / `continuationActive` / `terminationReason` loop guards, and a 2-second internal time budget.
+- Opt-in non-destructive hook wiring (`pm.py wire --hooks [antigravity,claude]`) with `--dry-run` preview, atomic tmp+replace JSON writes, duplicate detection, and strict refusal on unparseable JSON, plus Hermes `cron add --workdir` & `pre_verify` guidance.
 - Cross-OS Hermes home resolution (`HERMES_HOME` env override, `%LOCALAPPDATA%\hermes` on Windows, `~/.hermes` on Linux/macOS) in shared `_links.py`, `install.py`, and `pm.py`, plus legacy Windows `~/.hermes` migration warnings in `pm.py doctor`.
 - Stdlib filesystem detection across Linux (`/proc/mounts`), macOS (`mount`), and Windows (`GetVolumeInformationW` / UNC) with automatic portable copy-sync fallback on non-POSIX/cross-OS filesystems (`ntfs`, `ntfs3`, `fuseblk`, `drvfs`, `9p`, `exfat`, `vfat`, `fat32`, `unc`).
 - `pm.py wire --copy` portable mirror mode for dual-boot shared NTFS repositories, managed copy sync/stale detection (`synced (copy)` / `stale`), Git `core.symlinks=false` text-stub detection and recovery, exact `SKILL.md` casing checks, `.git` requirement warnings for Hermes, and Git `dubious ownership` diagnostics.
-- Dual-Boot & Shared Partitions documentation in `README.md` and `SKILL.md`.
+- Dual-Boot & Shared Partitions and Deterministic Automation guides in `README.md`, plus `pm.py drift --mark` integration in `SKILL.md` Step 5.
+
+### Changed
+- Upgraded `AGENTS.md` trigger snippet in `pm.py` and `README.md` from a passive reminder to an imperative conditional Definition-of-Done (`>=2` source files or non-trivial workflows).
+- Separated meta-repo vs target-repo `.gitignore` visibility messaging in `pm.py status` and `pm.py wire`.
 
 ### Fixed
 - Windows YAML double-quoted escaped backslash decoding (`"D:\\path\\repo"`) and case-insensitive path matching in `parse_hermes_trusted_dirs()`.
