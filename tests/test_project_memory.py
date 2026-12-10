@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import shutil
@@ -6,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SKILL_DIR = REPO_ROOT / "skills" / "project-memory"
@@ -19,13 +21,23 @@ INSTALLER_SH = REPO_ROOT / "install.sh"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import _links  # noqa: E402
 from _links import (  # noqa: E402
+    _detect_linux_fs,
+    _detect_macos_fs,
     create_dir_link,
+    dir_matches_source,
+    file_matches_source,
+    hermes_home_dir,
+    is_git_symlink_stub,
     is_link_or_junction,
+    is_non_portable_fs,
     is_unc_path,
+    legacy_windows_hermes_home,
     link_matches_target,
     remove_link_safely,
 )
+import pm  # noqa: E402
 
 
 def make_home_env(home: Path | None, extra: dict[str, str] | None = None) -> dict[str, str]:
@@ -33,9 +45,15 @@ def make_home_env(home: Path | None, extra: dict[str, str] | None = None) -> dic
     if home is not None:
         env["HOME"] = str(home)
         env["USERPROFILE"] = str(home)
+        env["LOCALAPPDATA"] = str(home / "AppData" / "Local")
+        env.pop("HERMES_HOME", None)
     if extra:
         env.update(extra)
     return env
+
+
+def test_hermes_home(home: Path) -> Path:
+    return hermes_home_dir(home, environ=make_home_env(home))
 
 
 def run_validator(*args: str) -> subprocess.CompletedProcess[str]:
@@ -52,9 +70,11 @@ def run_pm(
     home: Path | None = None,
     pm_script: Path = PM_CLI,
     extra_env: dict[str, str] | None = None,
+    stdin_text: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, str(pm_script), *args],
+        input=stdin_text,
         capture_output=True,
         text=True,
         env=make_home_env(home, extra_env),
@@ -374,14 +394,15 @@ class TestInstaller(unittest.TestCase):
     def test_autodetect_install_idempotent_and_uninstall(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
+            hermes_dir = test_hermes_home(home)
             (home / ".gemini" / "config").mkdir(parents=True)
-            (home / ".hermes").mkdir(parents=True)
+            hermes_dir.mkdir(parents=True)
 
             first = run_installer(home)
             self.assertEqual(first.returncode, 0, msg=first.stderr)
 
             agy_link = home / ".gemini" / "config" / "skills" / "project-memory"
-            hermes_link = home / ".hermes" / "skills" / "project-memory"
+            hermes_link = hermes_dir / "skills" / "project-memory"
             agents_link = home / ".agents" / "skills" / "project-memory"
             claude_link = home / ".claude" / "skills" / "project-memory"
 
@@ -440,7 +461,7 @@ class TestInstaller(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(ver.returncode, 0, msg=ver.stderr)
-            self.assertIn("project-memory 1.1.1", ver.stdout)
+            self.assertIn("project-memory 1.1.2", ver.stdout)
 
             dry = subprocess.run(
                 ["bash", str(INSTALLER_SH), "--dry-run"],
@@ -598,14 +619,15 @@ class TestPmCli(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             home = root / "home"
+            hermes_dir = test_hermes_home(home)
             repo = root / "my-repo"
-            (home / ".hermes").mkdir(parents=True)
+            hermes_dir.mkdir(parents=True)
             (repo / ".agents" / "skills" / "demo-flow").mkdir(parents=True)
             (repo / ".agents" / "skills" / "demo-flow" / "SKILL.md").write_text(
                 "---\nname: demo-flow\ndescription: Use when running demo flow.\n---\n# Demo\n",
                 encoding="utf-8",
             )
-            cfg = home / ".hermes" / "config.yaml"
+            cfg = hermes_dir / "config.yaml"
             cfg.write_text("skills:\n  trusted_project_dirs:\n    - /some/other/repo\n", encoding="utf-8")
 
             st_missing = run_pm("status", str(repo), home=home)
@@ -637,9 +659,10 @@ class TestDoctorAndUpdate(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             home = root / "home"
+            hermes_dir = test_hermes_home(home)
             repo = root / "my-repo"
-            (home / ".hermes").mkdir(parents=True)
-            (home / ".hermes" / "config.yaml").write_text(
+            hermes_dir.mkdir(parents=True)
+            (hermes_dir / "config.yaml").write_text(
                 f"skills:\n  write_approval: true\n  trusted_project_dirs:\n    - {repo.resolve()}\n",
                 encoding="utf-8",
             )
@@ -671,9 +694,10 @@ class TestDoctorAndUpdate(unittest.TestCase):
             create_dir_link(dangling, gone)
             gone.rmdir()
 
-            # Also install into ~/.hermes without write_approval enabled
-            (home / ".hermes").mkdir(parents=True)
-            create_dir_link(home / ".hermes" / "skills" / "project-memory", SKILL_DIR)
+            # Also install into Hermes home without write_approval enabled
+            hermes_dir = test_hermes_home(home)
+            hermes_dir.mkdir(parents=True)
+            create_dir_link(hermes_dir / "skills" / "project-memory", SKILL_DIR)
 
             doc = run_pm("doctor", home=home)
             self.assertEqual(doc.returncode, 1)
@@ -782,6 +806,578 @@ class TestDoctorAndUpdate(unittest.TestCase):
             stale = run_pm("doctor", home=home, extra_env=env)
             self.assertEqual(stale.returncode, 0, msg=stale.stdout + stale.stderr)
             self.assertIn("differs from bundled asset", stale.stdout)
+
+
+class TestCrossOsAndDualBoot(unittest.TestCase):
+    def test_hermes_home_dir_cross_os_and_env_override(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            win_local = home / "CustomLocal"
+            self.assertEqual(
+                hermes_home_dir(home, platform_name="win32", environ={"LOCALAPPDATA": str(win_local)}),
+                win_local / "hermes",
+            )
+            self.assertEqual(
+                hermes_home_dir(home, platform_name="win32", environ={}),
+                home / "AppData" / "Local" / "hermes",
+            )
+            self.assertEqual(
+                hermes_home_dir(home, platform_name="linux", environ={}),
+                home / ".hermes",
+            )
+            self.assertEqual(
+                hermes_home_dir(home, platform_name="darwin", environ={}),
+                home / ".hermes",
+            )
+            self.assertEqual(
+                hermes_home_dir(home, platform_name="win32", environ={"HERMES_HOME": "~/custom-hermes"}),
+                home / "custom-hermes",
+            )
+
+            # Legacy ~/.hermes detected on Windows when active home is %LOCALAPPDATA%\hermes
+            (home / ".hermes").mkdir()
+            self.assertEqual(
+                legacy_windows_hermes_home(home, platform_name="win32", environ={"LOCALAPPDATA": str(win_local)}),
+                home / ".hermes",
+            )
+            self.assertIsNone(legacy_windows_hermes_home(home, platform_name="linux", environ={}))
+
+    def test_installer_hermes_home_env_and_idempotent_copy_updates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            custom_hermes = root / "portable-hermes"
+            env = {"HERMES_HOME": str(custom_hermes)}
+
+            first = run_installer(home, "--target", "hermes", "--copy", extra_env=env)
+            self.assertEqual(first.returncode, 0, msg=first.stderr)
+            dest = custom_hermes / "skills" / "project-memory"
+            self.assertTrue((dest / "SKILL.md").is_file())
+            self.assertFalse(is_link_or_junction(dest))
+
+            # Second run with identical copy is idempotent OK
+            second = run_installer(home, "--target", "hermes", extra_env=env)
+            self.assertEqual(second.returncode, 0, msg=second.stderr)
+            self.assertIn("already installed (copy)", second.stdout)
+
+            # Modify copied file to make it stale
+            (dest / "README-stale.txt").write_text("drift\n", encoding="utf-8")
+            refused = run_installer(home, "--target", "hermes", extra_env=env)
+            self.assertEqual(refused.returncode, 1)
+            self.assertIn("stale copy", refused.stderr)
+
+            # Re-running with --copy refreshes cleanly
+            updated = run_installer(home, "--target", "hermes", "--copy", extra_env=env)
+            self.assertEqual(updated.returncode, 0, msg=updated.stderr)
+            self.assertIn("UPDATED", updated.stdout)
+            self.assertFalse((dest / "README-stale.txt").exists())
+
+    def test_hermes_trust_windows_yaml_escaping_and_missing_git_check(self) -> None:
+        self.assertEqual(pm._parse_yaml_path_scalar(r'"D:\\Shared\\NewProj"'), r"D:\Shared\NewProj")
+        self.assertEqual(pm._parse_yaml_path_scalar(r"'D:\Shared\NewProj'"), r"D:\Shared\NewProj")
+        self.assertEqual(pm._parse_yaml_path_scalar("/mnt/shared/app  # dual-boot"), "/mnt/shared/app")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            custom_hermes = root / "hermes-home"
+            repo = root / "shared-repo"
+            custom_hermes.mkdir(parents=True)
+            (repo / ".agents" / "skills" / "demo-flow").mkdir(parents=True)
+            (repo / ".agents" / "skills" / "demo-flow" / "SKILL.md").write_text(
+                "---\nname: demo-flow\ndescription: Use when running demo flow.\n---\n# Demo\n",
+                encoding="utf-8",
+            )
+            escaped_repo = str(repo.resolve()).replace("\\", "\\\\")
+            (custom_hermes / "config.yaml").write_text(
+                f'skills:\n  trusted_project_dirs:\n    - "{escaped_repo}"\n',
+                encoding="utf-8",
+            )
+            env = {"HERMES_HOME": str(custom_hermes)}
+
+            st = run_pm("status", str(repo), home=home, extra_env=env)
+            self.assertEqual(st.returncode, 0, msg=st.stderr)
+            self.assertIn("Hermes trust: trusted", st.stdout)
+            self.assertIn("no .git found", st.stdout)
+
+            doc = run_pm("doctor", str(repo), home=home, extra_env=env)
+            self.assertEqual(doc.returncode, 0, msg=doc.stdout + doc.stderr)
+            self.assertIn("Hermes project trust enabled", doc.stdout)
+            self.assertIn("No .git directory found", doc.stdout)
+
+            # Once .git exists, the missing-.git warning disappears
+            (repo / ".git").mkdir()
+            doc_git = run_pm("doctor", str(repo), home=home, extra_env=env)
+            self.assertEqual(doc_git.returncode, 0, msg=doc_git.stdout + doc_git.stderr)
+            self.assertNotIn("No .git directory found", doc_git.stdout)
+
+    def test_pm_wire_copy_mode_sync_stale_and_doctor_healthy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            repo = root / "shared-ntfs-repo"
+            (repo / ".git").mkdir(parents=True)
+            skill_dir = repo / ".agents" / "skills" / "api-be-fe-integration"
+            skill_dir.mkdir(parents=True)
+            skill_md = skill_dir / "SKILL.md"
+            skill_md.write_text(
+                "---\nname: api-be-fe-integration\ndescription: Use when wiring FE to BE.\n---\n# v1\n",
+                encoding="utf-8",
+            )
+
+            dry = run_pm("wire", str(repo), "--copy", "--dry-run", home=home)
+            self.assertEqual(dry.returncode, 0, msg=dry.stderr)
+            self.assertIn("[dry-run] copy (portable copy)", dry.stdout)
+            self.assertFalse((repo / ".claude").exists())
+
+            wired = run_pm("wire", str(repo), "--copy", home=home)
+            self.assertEqual(wired.returncode, 0, msg=wired.stderr)
+            self.assertIn("COPIED (portable copy)", wired.stdout)
+            mirror = repo / ".claude" / "skills" / "api-be-fe-integration"
+            self.assertTrue(mirror.is_dir())
+            self.assertFalse(is_link_or_junction(mirror))
+
+            st_ok = run_pm("status", str(repo), home=home)
+            self.assertEqual(st_ok.returncode, 0, msg=st_ok.stderr)
+            self.assertIn("claude-link: synced (copy)", st_ok.stdout)
+
+            doc_ok = run_pm("doctor", str(repo), home=home)
+            self.assertEqual(doc_ok.returncode, 0, msg=doc_ok.stdout + doc_ok.stderr)
+            self.assertIn("Verdict: HEALTHY", doc_ok.stdout)
+            self.assertIn("synced (copy)", doc_ok.stdout)
+
+            # Edit canonical skill -> detected as stale copy, then refreshed by wire without needing --copy
+            skill_md.write_text(
+                "---\nname: api-be-fe-integration\ndescription: Use when wiring FE to BE.\n---\n# v2\n",
+                encoding="utf-8",
+            )
+            st_stale = run_pm("status", str(repo), home=home)
+            self.assertEqual(st_stale.returncode, 0, msg=st_stale.stderr)
+            self.assertIn("stale (copy", st_stale.stdout)
+
+            refreshed = run_pm("wire", str(repo), home=home)
+            self.assertEqual(refreshed.returncode, 0, msg=refreshed.stderr)
+            self.assertIn("SYNCED [claude]", refreshed.stdout)
+            self.assertIn("# v2", (mirror / "SKILL.md").read_text(encoding="utf-8"))
+
+    def test_links_filesystem_parsers_and_auto_copy_fallback(self) -> None:
+        sample_proc_mounts = (
+            "/dev/nvme0n1p2 / ext4 rw,relatime 0 0\n"
+            "/dev/nvme0n1p4 /mnt/Shared\\040Data fuseblk rw,nosuid 0 0\n"
+            "C:\\134 /mnt/c 9p rw,aname=drvfs;path=C:\\134 0 0\n"
+            "/dev/sdb1 /media/usb exfat rw 0 0\n"
+        )
+        self.assertEqual(_detect_linux_fs(Path("/home/user/proj"), sample_proc_mounts), "ext4")
+        self.assertEqual(_detect_linux_fs(Path("/mnt/Shared Data/proj"), sample_proc_mounts), "fuseblk")
+        self.assertEqual(_detect_linux_fs(Path("/mnt/c/Users/dev"), sample_proc_mounts), "drvfs")
+        self.assertEqual(_detect_linux_fs(Path("/media/usb/repo"), sample_proc_mounts), "exfat")
+
+        sample_macos_mount = (
+            "/dev/disk3s1s1 on / (apfs, sealed, local)\n"
+            "/dev/disk4s1 on /Volumes/SharedDrive (exfat, local, nodev)\n"
+        )
+        self.assertEqual(_detect_macos_fs(Path("/Users/dev/proj"), sample_macos_mount), "apfs")
+        self.assertEqual(_detect_macos_fs(Path("/Volumes/SharedDrive/proj"), sample_macos_mount), "exfat")
+
+        self.assertTrue(is_non_portable_fs("ntfs3", platform_name="linux"))
+        self.assertTrue(is_non_portable_fs("fuseblk", platform_name="linux"))
+        self.assertTrue(is_non_portable_fs("exfat", platform_name="win32"))
+        self.assertFalse(is_non_portable_fs("ext4", platform_name="linux"))
+        self.assertFalse(is_non_portable_fs("ntfs", platform_name="win32"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / ".agents" / "skills" / "demo-flow"
+            src.mkdir(parents=True)
+            (src / "SKILL.md").write_text(
+                "---\nname: demo-flow\ndescription: Use when testing fs fallback.\n---\n# Demo\n",
+                encoding="utf-8",
+            )
+            dest = root / ".claude" / "skills" / "demo-flow"
+            with mock.patch.object(_links, "detect_filesystem_type", return_value="exfat"):
+                mode = create_dir_link(dest, src, link_target_str="../../.agents/skills/demo-flow")
+            self.assertEqual(mode, "copy")
+            self.assertTrue((dest / "SKILL.md").is_file())
+            self.assertFalse(is_link_or_junction(dest))
+
+    def test_git_symlink_stub_detection_and_wire_copy_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            skill_dir = repo / ".agents" / "skills" / "api-flow"
+            skill_dir.mkdir(parents=True)
+            (skill_dir / "SKILL.md").write_text(
+                "---\nname: api-flow\ndescription: Use when testing git stubs.\n---\n# API\n",
+                encoding="utf-8",
+            )
+            stub = repo / ".claude" / "skills" / "api-flow"
+            stub.parent.mkdir(parents=True)
+            stub.write_text("../../.agents/skills/api-flow\n", encoding="utf-8")
+
+            self.assertTrue(is_git_symlink_stub(stub, "../../.agents/skills/api-flow"))
+            state = pm.claude_link_state(repo, "api-flow", skill_dir)
+            self.assertIn("git symlink stub", state)
+
+            # Default wire refuses to overwrite without --copy
+            refused = run_pm("wire", str(repo), "--skip-agents-md")
+            self.assertEqual(refused.returncode, 1)
+            self.assertIn("git symlink stub", refused.stderr)
+
+            # wire --copy cleanly replaces the text stub with a real portable copy
+            fixed = run_pm("wire", str(repo), "--copy", "--skip-agents-md")
+            self.assertEqual(fixed.returncode, 0, msg=fixed.stderr)
+            self.assertIn("replaced git stub", fixed.stdout)
+            self.assertTrue(stub.is_dir())
+            self.assertTrue((stub / "SKILL.md").is_file())
+
+    def test_crlf_lf_normalized_matching_for_files_and_dirs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            dst = root / "dst"
+            src.mkdir()
+            dst.mkdir()
+            (src / "SKILL.md").write_bytes(b"---\nname: test\n---\nHello\nWorld\n")
+            (dst / "SKILL.md").write_bytes(b"---\r\nname: test\r\n---\r\nHello\r\nWorld\r\n")
+            self.assertTrue(file_matches_source(dst / "SKILL.md", src / "SKILL.md"))
+            self.assertTrue(dir_matches_source(dst, src))
+
+            # Binary files still require exact byte equality
+            (src / "bin.dat").write_bytes(b"\x00\x01\r\n")
+            (dst / "bin.dat").write_bytes(b"\x00\x01\n")
+            self.assertFalse(file_matches_source(dst / "bin.dat", src / "bin.dat"))
+            self.assertFalse(dir_matches_source(dst, src))
+
+    def test_doctor_and_status_flag_wrong_case_skill_md(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            bad_dir = repo / ".agents" / "skills" / "case-trap"
+            bad_dir.mkdir(parents=True)
+            (bad_dir / "skill.md").write_text(
+                "---\nname: case-trap\ndescription: Use when checking file casing.\n---\n# Trap\n",
+                encoding="utf-8",
+            )
+            st = run_pm("status", str(repo))
+            self.assertEqual(st.returncode, 1)
+            self.assertIn("wrong-case skill file", st.stderr)
+
+            doc = run_pm("doctor", str(repo))
+            self.assertEqual(doc.returncode, 1)
+            self.assertIn("Wrong-case skill file", doc.stdout)
+            self.assertIn("Verdict: UNHEALTHY", doc.stdout)
+
+
+class TestDriftAndHooks(unittest.TestCase):
+    def _git(self, cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+        res = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, msg=f"git {args} failed: {res.stderr}")
+        return res
+
+    def _init_repo(self, repo: Path) -> None:
+        repo.mkdir(parents=True, exist_ok=True)
+        self._git(repo, "init", "-b", "main")
+        self._git(repo, "config", "user.name", "Test")
+        self._git(repo, "config", "user.email", "test@example.com")
+        (repo / "src").mkdir(exist_ok=True)
+        (repo / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+        (repo / "src" / "b.py").write_text("b = 2\n", encoding="utf-8")
+        self._git(repo, "add", ".")
+        self._git(repo, "commit", "-m", "initial")
+
+    def test_drift_live_working_tree_threshold_suppression_and_mark(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "app"
+            self._init_repo(repo)
+
+            # Clean tree -> 0 drift
+            clean = run_pm("drift", str(repo), "--json")
+            self.assertEqual(clean.returncode, 0, msg=clean.stderr)
+            self.assertFalse(json.loads(clean.stdout)["needs_review"])
+
+            # 1 dirty source file (< default threshold 2) -> below threshold
+            (repo / "src" / "a.py").write_text("a = 10\n", encoding="utf-8")
+            one = json.loads(run_pm("drift", str(repo), "--json").stdout)
+            self.assertFalse(one["needs_review"])
+            self.assertEqual(one["dirty_source_files"], ["src/a.py"])
+
+            # 2 dirty source files -> drift detected
+            (repo / "src" / "b.py").write_text("b = 20\n", encoding="utf-8")
+            two = json.loads(run_pm("drift", str(repo), "--json").stdout)
+            self.assertTrue(two["needs_review"])
+            self.assertEqual(two["status"], "stale")
+
+            # Touching .agents/skills/ suppresses nag during the same turn
+            skill = repo / ".agents" / "skills" / "demo-flow"
+            skill.mkdir(parents=True)
+            (skill / "SKILL.md").write_text(
+                "---\nname: demo-flow\ndescription: Use when running demo flow.\n---\n# Demo\n",
+                encoding="utf-8",
+            )
+            suppressed = json.loads(run_pm("drift", str(repo), "--json").stdout)
+            self.assertFalse(suppressed["needs_review"])
+            self.assertTrue(suppressed["skills_touched"])
+
+            # Remove skill dirtiness and test --mark clearing + re-trigger on further edit
+            shutil.rmtree(repo / ".agents")
+            marked = run_pm("drift", str(repo), "--mark")
+            self.assertEqual(marked.returncode, 0, msg=marked.stderr)
+            self.assertIn("MARKED [drift]", marked.stdout)
+
+            after_mark = json.loads(run_pm("drift", str(repo), "--json").stdout)
+            self.assertFalse(after_mark["needs_review"])
+            self.assertIn("marked reviewed", after_mark["message"])
+
+            # Editing only 1 of the already-dirty files stays below threshold (delta = 1)
+            (repo / "src" / "b.py").write_text("b = 30\n", encoding="utf-8")
+            one_delta = json.loads(run_pm("drift", str(repo), "--json").stdout)
+            self.assertFalse(one_delta["needs_review"])
+            self.assertEqual(one_delta["changed_since_mark"], ["src/b.py"])
+
+            # Editing a 2nd source file reaches threshold -> triggers again
+            (repo / "src" / "a.py").write_text("a = 30\n", encoding="utf-8")
+            two_delta = json.loads(run_pm("drift", str(repo), "--json").stdout)
+            self.assertTrue(two_delta["needs_review"])
+            self.assertEqual(two_delta["changed_since_mark"], ["src/a.py", "src/b.py"])
+
+    def test_drift_ci_chicken_and_egg_regression_and_untracked_graceful(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "ci-repo"
+            self._init_repo(repo)
+
+            # Untracked / gitignored skills -> graceful exit 0 even with --fail-on-drift
+            (repo / ".gitignore").write_text(".agents/\n", encoding="utf-8")
+            (repo / ".agents" / "skills" / "local-only").mkdir(parents=True)
+            (repo / ".agents" / "skills" / "local-only" / "SKILL.md").write_text(
+                "---\nname: local-only\ndescription: Use when testing local skills.\n---\n# Local\n",
+                encoding="utf-8",
+            )
+            untracked = run_pm("drift", str(repo), "--ci", "--fail-on-drift")
+            self.assertEqual(untracked.returncode, 0, msg=untracked.stderr)
+            self.assertIn("skills not tracked; CI drift n/a", untracked.stdout)
+
+            # Tracked skills committed at HEAD -> 0 drift (no chicken-and-egg loop!)
+            (repo / ".gitignore").unlink()
+            self._git(repo, "add", ".agents/skills/local-only/SKILL.md")
+            self._git(repo, "commit", "-m", "add project skill")
+            audited = run_pm("drift", str(repo), "--ci", "--fail-on-drift")
+            self.assertEqual(audited.returncode, 0, msg=audited.stdout + audited.stderr)
+            self.assertIn("0 source commits", audited.stdout)
+
+            # Add 2 source commits after skill commit -> CI drift fails with --fail-on-drift
+            (repo / "src" / "a.py").write_text("a = 2\n", encoding="utf-8")
+            self._git(repo, "add", "src/a.py")
+            self._git(repo, "commit", "-m", "change a")
+            (repo / "src" / "b.py").write_text("b = 3\n", encoding="utf-8")
+            self._git(repo, "add", "src/b.py")
+            self._git(repo, "commit", "-m", "change b")
+
+            stale_ci = run_pm("drift", str(repo), "--ci", "--fail-on-drift")
+            self.assertEqual(stale_ci.returncode, 1)
+            self.assertIn("2 source commit(s)", stale_ci.stdout)
+
+            # Commit a skill update -> returns cleanly to 0 drift
+            (repo / ".agents" / "skills" / "local-only" / "SKILL.md").write_text(
+                "---\nname: local-only\ndescription: Use when testing local skills.\n---\n# Updated\n",
+                encoding="utf-8",
+            )
+            self._git(repo, "add", ".agents/skills/local-only/SKILL.md")
+            self._git(repo, "commit", "-m", "update skill after refactor")
+            clean_again = run_pm("drift", str(repo), "--ci", "--fail-on-drift")
+            self.assertEqual(clean_again.returncode, 0, msg=clean_again.stdout + clean_again.stderr)
+            self.assertIn("0 source commits", clean_again.stdout)
+
+    def test_drift_state_isolated_across_git_worktrees(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            main_wt = root / "main-wt"
+            side_wt = root / "side-wt"
+            self._init_repo(main_wt)
+            self._git(main_wt, "worktree", "add", "-b", "feature", str(side_wt))
+            self.assertTrue((side_wt / ".git").is_file())
+
+            # Dirty both worktrees
+            for wt in (main_wt, side_wt):
+                (wt / "src" / "a.py").write_text("a = 99\n", encoding="utf-8")
+                (wt / "src" / "b.py").write_text("b = 99\n", encoding="utf-8")
+
+            # Marking main worktree clears ONLY main worktree, not side worktree
+            mark_main = run_pm("drift", str(main_wt), "--mark")
+            self.assertEqual(mark_main.returncode, 0, msg=mark_main.stderr)
+            self.assertFalse(json.loads(run_pm("drift", str(main_wt), "--json").stdout)["needs_review"])
+            self.assertTrue(json.loads(run_pm("drift", str(side_wt), "--json").stdout)["needs_review"])
+
+            # Marking side worktree works cleanly even though .git is a worktree file
+            mark_side = run_pm("drift", str(side_wt), "--mark")
+            self.assertEqual(mark_side.returncode, 0, msg=mark_side.stderr)
+            self.assertFalse(json.loads(run_pm("drift", str(side_wt), "--json").stdout)["needs_review"])
+
+    def test_hook_claude_antigravity_hermes_dialects_loop_guards_and_fail_open(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1) Claude Code: nudge -> loop guard auto-marks -> next fresh turn is clean {}
+            repo_c = root / "claude-repo"
+            self._init_repo(repo_c)
+            (repo_c / "src" / "a.py").write_text("a = 42\n", encoding="utf-8")
+            (repo_c / "src" / "b.py").write_text("b = 43\n", encoding="utf-8")
+
+            claude_in = json.dumps({"stop_hook_active": False, "cwd": str(repo_c)})
+            res_claude = run_pm("hook", stdin_text=claude_in)
+            self.assertEqual(res_claude.returncode, 0, msg=res_claude.stderr)
+            out_claude = json.loads(res_claude.stdout)
+            self.assertEqual(out_claude.get("decision"), "block")
+            self.assertIn("/project-memory save", out_claude.get("reason", ""))
+            self.assertIn("already marked", out_claude.get("reason", ""))
+
+            claude_loop = json.dumps({"stop_hook_active": True, "cwd": str(repo_c)})
+            res_claude_loop = run_pm("hook", stdin_text=claude_loop)
+            self.assertEqual(res_claude_loop.returncode, 0)
+            self.assertEqual(json.loads(res_claude_loop.stdout), {})
+
+            # Next fresh turn with no new edits must NOT re-nag (marked on nudge / continuation)
+            res_claude_next = run_pm("hook", stdin_text=claude_in)
+            self.assertEqual(res_claude_next.returncode, 0)
+            self.assertEqual(json.loads(res_claude_next.stdout), {})
+
+            # 2) Antigravity: USER_CANCELED does not mark; missing continuationActive still never loops
+            repo_a = root / "agy-repo"
+            self._init_repo(repo_a)
+            (repo_a / "src" / "a.py").write_text("a = 50\n", encoding="utf-8")
+            (repo_a / "src" / "b.py").write_text("b = 51\n", encoding="utf-8")
+
+            agy_cancel = json.dumps(
+                {"continuationActive": False, "terminationReason": "USER_CANCELED", "cwd": str(repo_a)}
+            )
+            self.assertEqual(json.loads(run_pm("hook", stdin_text=agy_cancel).stdout), {})
+
+            # Payload WITHOUT continuationActive or executionNum (matches real CLI quirk)
+            agy_minimal = json.dumps({"terminationReason": "NO_TOOL_CALL", "cwd": str(repo_a)})
+            res_agy = run_pm("hook", stdin_text=agy_minimal)
+            self.assertEqual(res_agy.returncode, 0, msg=res_agy.stderr)
+            out_agy = json.loads(res_agy.stdout)
+            self.assertEqual(set(out_agy.keys()), {"decision", "reason"})
+            self.assertEqual(out_agy["decision"], "continue")
+            self.assertIn("already marked", out_agy["reason"])
+
+            # Repeating the exact same minimal payload MUST return {} (mark-on-nudge prevents loops)
+            self.assertEqual(json.loads(run_pm("hook", stdin_text=agy_minimal).stdout), {})
+
+            # executionNum > 0 without continuationActive also guards and auto-marks cleanly
+            (repo_a / "src" / "a.py").write_text("a = 52\n", encoding="utf-8")
+            (repo_a / "src" / "b.py").write_text("b = 53\n", encoding="utf-8")
+            agy_exec = json.dumps({"executionNum": 1, "terminationReason": "NO_TOOL_CALL", "cwd": str(repo_a)})
+            self.assertEqual(json.loads(run_pm("hook", stdin_text=agy_exec).stdout), {})
+            self.assertEqual(json.loads(run_pm("hook", stdin_text=agy_minimal).stdout), {})
+
+            # 3) Hermes pre_verify dialect -> {"action": "continue", "message": ...}
+            repo_h = root / "hermes-repo"
+            self._init_repo(repo_h)
+            (repo_h / "src" / "a.py").write_text("a = 60\n", encoding="utf-8")
+            (repo_h / "src" / "b.py").write_text("b = 61\n", encoding="utf-8")
+
+            hermes_in = json.dumps(
+                {"hook_event_name": "pre_verify", "cwd": str(repo_h), "profile": "default", "extra": {}}
+            )
+            res_hermes = run_pm("hook", stdin_text=hermes_in)
+            self.assertEqual(res_hermes.returncode, 0, msg=res_hermes.stderr)
+            out_hermes = json.loads(res_hermes.stdout)
+            self.assertEqual(out_hermes.get("action"), "continue")
+            self.assertIn("/project-memory save", out_hermes.get("message", ""))
+
+            # 4) Fail-open on malformed JSON or nonexistent directory
+            bad_json = run_pm("hook", stdin_text="{not-valid-json")
+            self.assertEqual(bad_json.returncode, 0)
+            self.assertEqual(json.loads(bad_json.stdout), {})
+
+            missing_dir = run_pm("hook", str(root / "does-not-exist"), "--harness", "claude", stdin_text="{}")
+            self.assertEqual(missing_dir.returncode, 0)
+            self.assertEqual(json.loads(missing_dir.stdout), {})
+
+    def test_drift_per_file_delta_ignores_preexisting_untracked_and_harness_rules(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            repo = root / "dirty-target"
+            self._init_repo(repo)
+
+            # Simulate real repo with pre-existing untracked docs/reports
+            for idx in range(5):
+                (repo / f"REPORT_{idx}.md").write_text(f"# Report {idx}\n", encoding="utf-8")
+
+            # wire --hooks automatically seeds baseline so pre-existing files don't trigger false drift
+            wired = run_pm("wire", str(repo), "--hooks", "antigravity", "--skip-claude", home=home)
+            self.assertEqual(wired.returncode, 0, msg=wired.stderr)
+            self.assertIn("BASELINE [drift]", wired.stdout)
+
+            # Harness instruction files (AGENTS.md, CLAUDE.md, GEMINI.md) + 1 source file edit -> no drift
+            (repo / "CLAUDE.md").write_text("# Claude rules\n", encoding="utf-8")
+            (repo / "GEMINI.md").write_text("# Gemini rules\n", encoding="utf-8")
+            (repo / "src" / "a.py").write_text("a = 101\n", encoding="utf-8")
+            one = json.loads(run_pm("drift", str(repo), "--json").stdout)
+            self.assertFalse(one["needs_review"])
+            self.assertEqual(one["changed_since_mark"], ["src/a.py"])
+            self.assertNotIn("AGENTS.md", one["dirty_source_files"])
+            self.assertNotIn("CLAUDE.md", one["dirty_source_files"])
+            self.assertNotIn("GEMINI.md", one["dirty_source_files"])
+
+            # Editing a 2nd source file triggers drift cleanly
+            (repo / "src" / "b.py").write_text("b = 102\n", encoding="utf-8")
+            two = json.loads(run_pm("drift", str(repo), "--json").stdout)
+            self.assertTrue(two["needs_review"])
+            self.assertEqual(two["changed_since_mark"], ["src/a.py", "src/b.py"])
+
+    def test_wire_hooks_non_destructive_merge_idempotent_dry_run_and_refuses_corrupt_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            repo = root / "target-repo"
+            repo.mkdir(parents=True)
+            # Pre-populate existing foreign hook configs
+            agy_hooks = repo / ".agents" / "hooks.json"
+            agy_hooks.parent.mkdir(parents=True)
+            agy_original = {"lint-checker": {"PostToolUse": [{"matcher": "run_command", "hooks": []}]}}
+            agy_hooks.write_text(json.dumps(agy_original, indent=2) + "\n", encoding="utf-8")
+
+            claude_settings = repo / ".claude" / "settings.json"
+            claude_settings.parent.mkdir(parents=True)
+            claude_original = {
+                "permissions": {"allow": ["Bash(npm test)"]},
+                "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "echo user-stop"}]}]},
+            }
+            claude_settings.write_text(json.dumps(claude_original, indent=2) + "\n", encoding="utf-8")
+
+            # --dry-run previews without modifying files
+            dry = run_pm("wire", str(repo), "--hooks", "--dry-run", "--skip-claude", home=home)
+            self.assertEqual(dry.returncode, 0, msg=dry.stderr)
+            self.assertIn("[dry-run] [hooks:antigravity]", dry.stdout)
+            self.assertEqual(json.loads(agy_hooks.read_text(encoding="utf-8")), agy_original)
+
+            # Real merge preserves foreign keys in BOTH files
+            wired = run_pm("wire", str(repo), "--hooks", "antigravity,claude", "--skip-agents-md", home=home)
+            self.assertEqual(wired.returncode, 0, msg=wired.stderr)
+            self.assertIn("WIRED [hooks:antigravity]", wired.stdout)
+            self.assertIn("WIRED [hooks:claude]", wired.stdout)
+
+            agy_after = json.loads(agy_hooks.read_text(encoding="utf-8"))
+            self.assertIn("lint-checker", agy_after)
+            self.assertIn("project-memory-drift", agy_after)
+
+            claude_after = json.loads(claude_settings.read_text(encoding="utf-8"))
+            self.assertEqual(claude_after["permissions"], claude_original["permissions"])
+            self.assertEqual(len(claude_after["hooks"]["Stop"]), 2)
+
+            # Re-run is idempotent (no duplicate hooks)
+            again = run_pm("wire", str(repo), "--hooks", "antigravity,claude", "--skip-agents-md", home=home)
+            self.assertEqual(again.returncode, 0, msg=again.stderr)
+            self.assertIn("already wired", again.stdout)
+            self.assertEqual(len(json.loads(claude_settings.read_text(encoding="utf-8"))["hooks"]["Stop"]), 2)
+
+            # Corrupt JSON is strictly refused without overwriting bytes
+            broken_raw = "{corrupt json\n"
+            claude_settings.write_text(broken_raw, encoding="utf-8")
+            refused = run_pm("wire", str(repo), "--hooks", "claude", "--skip-agents-md", home=home)
+            self.assertEqual(refused.returncode, 1)
+            self.assertIn("unparseable JSON", refused.stderr)
+            self.assertEqual(claude_settings.read_text(encoding="utf-8"), broken_raw)
 
 
 if __name__ == "__main__":

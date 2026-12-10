@@ -19,14 +19,19 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from _links import (  # noqa: E402
+    COPY_IGNORE,
     create_dir_link,
     create_file_link_or_copy,
+    dir_matches_source,
     file_matches_source,
+    hermes_home_dir,
     is_dangling_link,
     is_link_or_junction,
     link_matches_target,
+    portable_copy_reason,
     read_link_target,
     remove_link_safely,
+    sync_dir_copy,
 )
 from validate import parse_frontmatter  # noqa: E402
 
@@ -58,7 +63,7 @@ def target_dest(name: str, home: Path) -> Path:
     mapping = {
         "antigravity": home / ".gemini" / "config" / "skills" / SKILL_NAME,
         "claude": home / ".claude" / "skills" / SKILL_NAME,
-        "hermes": home / ".hermes" / "skills" / SKILL_NAME,
+        "hermes": hermes_home_dir(home) / "skills" / SKILL_NAME,
         "opencode": opencode_config_dir(home) / "skills" / SKILL_NAME,
         "agents": home / ".agents" / "skills" / SKILL_NAME,
     }
@@ -73,7 +78,7 @@ def detect_targets(home: Path) -> list[str]:
         targets.append("antigravity")
     if (home / ".claude").is_dir():
         targets.append("claude")
-    if (home / ".hermes").is_dir():
+    if os.environ.get("HERMES_HOME", "").strip() or hermes_home_dir(home).is_dir():
         targets.append("hermes")
     if os.environ.get("OPENCODE_CONFIG_DIR", "").strip() or (home / ".config" / "opencode").is_dir() or shutil.which("opencode"):
         targets.append("opencode")
@@ -269,26 +274,43 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 status = 1
         elif dest.exists():
-            print(
-                f"ERROR    [{name}] {dest} exists and is not a link (refusing to overwrite)",
-                file=sys.stderr,
-            )
-            status = 1
+            if dest.is_dir() and is_copied_project_memory(dest):
+                if dir_matches_source(dest, SRC_DIR):
+                    print(f"OK       [{name}] already installed (copy): {dest}")
+                elif args.copy or args.force:
+                    if args.dry_run:
+                        print(f"[dry-run] update copy {SRC_DIR} -> {dest}")
+                    else:
+                        sync_dir_copy(dest, SRC_DIR)
+                        print(f"UPDATED  [{name}] {dest} <- {SRC_DIR} (copy)")
+                else:
+                    print(
+                        f"ERROR    [{name}] {dest} is a stale copy (re-run with --copy or --force to update)",
+                        file=sys.stderr,
+                    )
+                    status = 1
+            else:
+                print(
+                    f"ERROR    [{name}] {dest} exists and is not a link (refusing to overwrite)",
+                    file=sys.stderr,
+                )
+                status = 1
         elif args.dry_run:
             mode = "copy" if args.copy else "link"
             print(f"[dry-run] {mode} {SRC_DIR} -> {dest}")
         elif args.copy:
             dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(SRC_DIR, dest)
+            shutil.copytree(SRC_DIR, dest, ignore=COPY_IGNORE)
             print(f"COPIED   [{name}] {dest} <- {SRC_DIR}")
         else:
+            reason = portable_copy_reason(dest, SRC_DIR)
             try:
                 mode = create_dir_link(dest, SRC_DIR)
             except OSError as exc:
                 print(f"ERROR    [{name}] {exc} (retry with --copy)", file=sys.stderr)
                 status = 1
             else:
-                label = "COPIED (UNC fallback)" if mode == "copy" else f"LINKED ({mode})"
+                label = f"COPIED ({reason or 'portable'} fallback)" if mode == "copy" else f"LINKED ({mode})"
                 print(f"{label:8s} [{name}] {dest} -> {SRC_DIR}")
         if name == "opencode" and handle_opencode_command(home, args) != 0:
             status = 1
