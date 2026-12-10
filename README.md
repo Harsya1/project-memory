@@ -105,7 +105,7 @@ Skills are passive until invoked. Add this conditional Definition-of-Done rule t
 ```markdown
 ## Project Memory
 
-Before reporting a task complete after modifying 2+ source files or resolving a non-trivial workflow, integration, or repeated debugging trap: run `/project-memory save` (or `/project-memory audit`), show the `project-memory:` status banner and diff for review, and mark drift reviewed with `pm.py drift --mark`.
+Before reporting a task complete after modifying 2+ source files or resolving a non-trivial workflow, integration, or repeated debugging trap: run `/project-memory save` (or `/project-memory audit`) and show the `project-memory:` status banner and diff for review.
 ```
 
 ## Deterministic Automation (Hooks, Hermes Cron & CI Drift Net)
@@ -118,8 +118,9 @@ Instructions in `AGENTS.md` are probabilistic. For deterministic reminders (**de
    python3 skills/project-memory/scripts/pm.py wire /path/to/target-repo --hooks
    ```
    - Safely deep-merges `project-memory-drift` into `.agents/hooks.json` (Antigravity) and `hooks.Stop` into `.claude/settings.json` (Claude Code) without touching foreign keys, refusing corrupt JSON, and writing atomically.
-   - `pm.py hook` is strictly fail-open (`exit 0`, `{}`) with a 2-second time budget, loop guards (`stop_hook_active` / `continuationActive`), and automatic suppression when `.agents/skills/` was already updated in the working tree.
-   - State is stored outside the working tree in `<git-common-dir>/project-memory-state.json` (keyed by repo path so git worktrees stay isolated; no tracked `.last-audit` commit loop).
+   - `pm.py hook` is strictly fail-open (`exit 0`, `{}`) with a 2-second time budget, loop guards (`stop_hook_active`, `continuationActive`, `executionNum > 0`) plus **harness-independent mark-on-nudge** outside the sandbox (zero loops, zero sandbox errors, zero permission prompts even if a CLI build omits continuation flags), and automatic suppression when `.agents/skills/` was already updated in the working tree.
+   - State is stored outside the working tree in `<git-common-dir>/project-memory-state.json` (keyed by repo path with per-file content hashes so git worktrees stay isolated and pre-existing untracked docs don't trigger false alarms on 1-file edits; `wire --hooks` automatically seeds the initial baseline).
+   - *Sandboxed CLI tip:* if your harness runs agent commands in a strict per-workspace sandbox that blocks symlinks to other repos, install globally with `python3 install.py --copy` so bundled scripts (`validate.py`, `pm.py`) remain readable directly inside the sandbox.
 
 2. **Hermes Agent scheduled repo audit & optional `pre_verify` hook:**
    ```bash

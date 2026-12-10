@@ -119,10 +119,10 @@ Start the memory update report with the exact status line matching what happened
 - Audited against disk with no changes needed: `project-memory: Skill '<skill-slug>' up to date (<path>)`
 
 Follow the banner with `git diff` and a brief **Added / Updated / Pruned** summary. When the skill is untracked or gitignored (`git diff` is empty), show the exact changed or created lines directly and state its gitignored/untracked status.
-- Mark the current repository state as reviewed so session-end hooks clear drift: `python3 <skill-dir>/scripts/pm.py drift --mark` (run this after `created!`, `patched`, `up to date`, or after confirming a task has no reusable skill changes).
+- When a `Stop` hook is wired via `pm.py wire --hooks`, drift is marked automatically outside the sandbox on the hook nudge/continuation pass (no manual `pm.py drift --mark` needed); if invoking `/project-memory save` or `audit` manually without an active `Stop` hook, run `python3 <skill-dir>/scripts/pm.py drift --mark` to clear drift for the reviewed state.
 - Do NOT auto-commit or push unless the user explicitly asks.
 - Note that most harnesses load skill indexes at session start, so a newly created skill appears in the next fresh session.
-- Completion criterion: exact status banner emitted, `pm.py drift --mark` executed, and user has a visible diff/summary to approve, even when `.agents/` is gitignored.
+- Completion criterion: exact status banner emitted and user has a visible diff/summary to approve, even when `.agents/` is gitignored.
 
 ## Anti-Drift Invariants
 
