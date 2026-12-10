@@ -27,8 +27,8 @@ Invoke as `/project-memory <subcommand>` (or `$project-memory` in Codex, or natu
 | `/project-memory save [topic]` *(default)* | Extract or patch a procedural workflow skill at `.agents/skills/<topic-slug>/SKILL.md` (or `~/.agents/skills/<topic-slug>/SKILL.md` only on explicit global request). |
 | `/project-memory audit [skill]` | Verify all `.agents/skills/*/SKILL.md` (or named skill) against disk, fix drift, prune fixed pitfalls, validate, and emit `patched` or `up to date`. |
 | `/project-memory status` | Run `python3 <skill-dir>/scripts/pm.py status` ([pm.py](./scripts/pm.py)): read-only inventory of skills, line counts, strict validation, Claude links, Hermes trust, `AGENTS.md` trigger, and gitignore status. |
-| `/project-memory wire` | Run `python3 <skill-dir>/scripts/pm.py wire --dry-run` (then apply on confirmation) to safely link `.claude/skills/<slug>`, add the `AGENTS.md` trigger snippet, and advise on `hermes skills trust` (`--trust-hermes` to execute). |
-| `/project-memory doctor` | Run `python3 <skill-dir>/scripts/pm.py doctor [repo]`: full `HEALTHY` / `UNHEALTHY` check across Python/git runtime, global harness links, Hermes `write_approval`, and target repo skills. |
+| `/project-memory wire` | Run `python3 <skill-dir>/scripts/pm.py wire --dry-run` (then apply on confirmation) to safely link `.claude/skills/<slug>` (auto-copy on non-POSIX/exFAT/shared mounts, or pass `--copy` on dual-boot shared NTFS), add the `AGENTS.md` trigger snippet, and advise on per-OS `hermes skills trust` (`--trust-hermes` to execute). |
+| `/project-memory doctor` | Run `python3 <skill-dir>/scripts/pm.py doctor [repo]`: full `HEALTHY` / `UNHEALTHY` check across Python/git runtime, global harness links (including `%LOCALAPPDATA%\hermes` / `$HERMES_HOME` on Windows), Hermes `write_approval`, filesystem portability, filename casing, and target repo skills. |
 | `/project-memory update` | Run `python3 <skill-dir>/scripts/pm.py update --check` (then apply without `--check` on confirmation) to fast-forward a git install (`v<old> -> v<new>`) or show the upgrade command for standalone installs. |
 
 If invoked without a subcommand, route to `save` (or `init` when the user asks to bootstrap a project from its docs).
@@ -72,10 +72,7 @@ Choose the target before writing:
 
 - **Naming:** Use specific, kebab-case workflow slugs (`a-z`, `0-9`, `-`, max 64 chars) such as `api-be-fe-integration`, `bff-api-development`, or `cms-form-builder`—never generic slugs (`notes`, `misc`, `project-info`) and never flat `.md` files (`<topic-slug>.md` is NOT auto-discovered across harnesses).
 - **Native discovery:** Antigravity, Gemini CLI, Hermes Agent, Codex, Cursor, and OpenCode discover `.agents/skills/*/SKILL.md` directly.
-- **Claude Code bridge (optional, only if repo uses Claude Code):** expose each skill via relative symlink instead of copying files:
-  ```bash
-  mkdir -p .claude/skills && ln -sfn ../../.agents/skills/<skill-slug> .claude/skills/<skill-slug>
-  ```
+- **Claude Code bridge (optional, only if repo uses Claude Code):** expose each skill via `pm.py wire` (relative symlink on single-OS POSIX, NTFS junction on single-OS Windows, or portable copy via `--copy` / automatic fallback on shared NTFS, exFAT, FAT32, or UNC mounts).
 - **Trigger reminder (optional):** add a 2-line section in the repo's `AGENTS.md` (and `CLAUDE.md` if present) instructing agents to run `project-memory` after non-trivial workflows, milestones, or repeated corrections.
 
 ## Procedure

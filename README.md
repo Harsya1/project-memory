@@ -63,7 +63,7 @@ python \\wsl.localhost\Ubuntu\home\<user>\projects\project-memory\install.py --t
 | Harness | Global Skill Path | In-Repo Project Skill Path |
 | :--- | :--- | :--- |
 | **Antigravity / Gemini CLI** | `~/.gemini/config/skills/` | `.agents/skills/` |
-| **Hermes Agent** | `~/.hermes/skills/` | `.agents/skills/` |
+| **Hermes Agent** | `~/.hermes/skills/` *(Linux/macOS)* or `%LOCALAPPDATA%\hermes\skills\` *(Windows, or `$HERMES_HOME`)* | `.agents/skills/` *(requires `.git` + per-OS `hermes skills trust`)* |
 | **OpenCode** | `~/.config/opencode/skills/` + `commands/project-memory.md` (`/`) | `.agents/skills/` |
 | **Codex / Cursor** | `~/.agents/skills/` | `.agents/skills/` |
 | **Claude Code** | `~/.claude/skills/` | `.claude/skills/` *(symlink to `.agents/skills/`)* |
@@ -85,7 +85,7 @@ Invoke directly as `/project-memory <subcommand>` in Antigravity, Claude Code, H
 | `/project-memory save [topic]` *(default)* | Extract or patch a procedural workflow skill at `.agents/skills/<topic-slug>/SKILL.md` (or `~/.agents/skills/<topic-slug>/SKILL.md` on explicit global request). |
 | `/project-memory audit [skill]` | Verify all `.agents/skills/*/SKILL.md` (or a named skill) against disk, fix drift, and prune fixed pitfalls. |
 | `/project-memory status` | Read-only inventory, line counts, strict validation, `.claude/skills` links, Hermes project trust, `AGENTS.md` trigger, and `.gitignore` check (`scripts/pm.py status`). |
-| `/project-memory wire` | Safely create `.claude/skills/<slug>` links (symlink / Windows junction), append the `AGENTS.md` trigger snippet, and advise on `hermes skills trust` (`--trust-hermes` to run it). |
+| `/project-memory wire` | Safely create `.claude/skills/<slug>` links (auto-copy on cross-OS/non-POSIX filesystems, or `--copy` for dual-boot shared NTFS), append the `AGENTS.md` trigger snippet, and advise on per-OS `hermes skills trust` (`--trust-hermes` to run it). |
 | `/project-memory doctor` | Full `HEALTHY` / `UNHEALTHY` diagnostic across Python/git runtime, global harness links, Hermes `write_approval`, and target repo skills (`scripts/pm.py doctor`). |
 | `/project-memory update` | Check (`--check`) or apply fast-forward updates (`v<old> -> v<new>`) for git installs, or print the exact upgrade command for standalone installs (`scripts/pm.py update`). |
 
@@ -115,6 +115,24 @@ project-memory: Skill '<skill-slug>' created! (.agents/skills/<skill-slug>/SKILL
 project-memory: Skill '<skill-slug>' patched (.agents/skills/<skill-slug>/SKILL.md)
 project-memory: Skill '<skill-slug>' up to date (.agents/skills/<skill-slug>/SKILL.md)
 ```
+
+## Dual-Boot & Shared Partitions (Linux + Windows + macOS)
+
+When one repository on a shared partition (NTFS / exFAT) is accessed from multiple operating systems:
+
+- **Per-OS Hermes setup:** Native Windows Hermes stores config and global skills in `%LOCALAPPDATA%\hermes` (or `$HERMES_HOME`), while Linux/macOS use `~/.hermes`. Run `install.py` once per OS, and trust the shared repo once per OS (Hermes stores OS-specific absolute paths in `skills.trusted_project_dirs` and requires a `.git` root):
+  ```powershell
+  # Windows (PowerShell)
+  python <project-memory-path>\install.py --target hermes --copy
+  hermes skills trust D:\path\to\shared-repo
+  ```
+  ```bash
+  # Linux / macOS
+  python3 <project-memory-path>/install.py --target hermes
+  hermes skills trust /mnt/shared/path/to/shared-repo
+  ```
+- **Portable `.claude/skills/` mirrors (no broken cross-OS symlinks):** Linux symlinks written onto NTFS/exFAT break on Windows, and Windows NTFS junctions (`D:\...`) break on Linux/macOS. `pm.py wire` automatically falls back to portable copy-sync on non-POSIX/cross-OS mounts (`ntfs`, `ntfs3`, `fuseblk`, `drvfs`, `exfat`, `vfat`, `unc`), and on Windows NTFS you can explicitly opt in with `python skills/project-memory/scripts/pm.py wire --copy` (re-running `wire` refreshes stale copies).
+- **Shared NTFS Git ownership:** If Git reports `dubious ownership` on a dual-boot NTFS drive, run `git config --global --add safe.directory <repo-path>` on that OS (`pm.py status` and `pm.py doctor` detect this automatically).
 
 ## Safety & Write-Protection (Hermes)
 

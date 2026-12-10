@@ -4,6 +4,18 @@ All notable changes to `project-memory` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- Cross-OS Hermes home resolution (`HERMES_HOME` env override, `%LOCALAPPDATA%\hermes` on Windows, `~/.hermes` on Linux/macOS) in shared `_links.py`, `install.py`, and `pm.py`, plus legacy Windows `~/.hermes` migration warnings in `pm.py doctor`.
+- Stdlib filesystem detection across Linux (`/proc/mounts`), macOS (`mount`), and Windows (`GetVolumeInformationW` / UNC) with automatic portable copy-sync fallback on non-POSIX/cross-OS filesystems (`ntfs`, `ntfs3`, `fuseblk`, `drvfs`, `9p`, `exfat`, `vfat`, `fat32`, `unc`).
+- `pm.py wire --copy` portable mirror mode for dual-boot shared NTFS repositories, managed copy sync/stale detection (`synced (copy)` / `stale`), Git `core.symlinks=false` text-stub detection and recovery, exact `SKILL.md` casing checks, `.git` requirement warnings for Hermes, and Git `dubious ownership` diagnostics.
+- Dual-Boot & Shared Partitions documentation in `README.md` and `SKILL.md`.
+
+### Fixed
+- Windows YAML double-quoted escaped backslash decoding (`"D:\\path\\repo"`) and case-insensitive path matching in `parse_hermes_trusted_dirs()`.
+- Line-ending (`CRLF`/`LF`) normalization in `file_matches_source()` and `dir_matches_source()` to prevent false-positive stale warnings across Windows and Linux/macOS, plus idempotent updates for copied `project-memory` installs in `install.py`.
+
 ## [1.1.1] - 2026-12-09
 
 ### Added
