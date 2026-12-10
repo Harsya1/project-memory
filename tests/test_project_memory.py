@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SKILL_DIR = REPO_ROOT / "skills" / "project-memory"
@@ -19,13 +20,23 @@ INSTALLER_SH = REPO_ROOT / "install.sh"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import _links  # noqa: E402
 from _links import (  # noqa: E402
+    _detect_linux_fs,
+    _detect_macos_fs,
     create_dir_link,
+    dir_matches_source,
+    file_matches_source,
+    hermes_home_dir,
+    is_git_symlink_stub,
     is_link_or_junction,
+    is_non_portable_fs,
     is_unc_path,
+    legacy_windows_hermes_home,
     link_matches_target,
     remove_link_safely,
 )
+import pm  # noqa: E402
 
 
 def make_home_env(home: Path | None, extra: dict[str, str] | None = None) -> dict[str, str]:
@@ -33,9 +44,15 @@ def make_home_env(home: Path | None, extra: dict[str, str] | None = None) -> dic
     if home is not None:
         env["HOME"] = str(home)
         env["USERPROFILE"] = str(home)
+        env["LOCALAPPDATA"] = str(home / "AppData" / "Local")
+        env.pop("HERMES_HOME", None)
     if extra:
         env.update(extra)
     return env
+
+
+def test_hermes_home(home: Path) -> Path:
+    return hermes_home_dir(home, environ=make_home_env(home))
 
 
 def run_validator(*args: str) -> subprocess.CompletedProcess[str]:
@@ -374,14 +391,15 @@ class TestInstaller(unittest.TestCase):
     def test_autodetect_install_idempotent_and_uninstall(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
+            hermes_dir = test_hermes_home(home)
             (home / ".gemini" / "config").mkdir(parents=True)
-            (home / ".hermes").mkdir(parents=True)
+            hermes_dir.mkdir(parents=True)
 
             first = run_installer(home)
             self.assertEqual(first.returncode, 0, msg=first.stderr)
 
             agy_link = home / ".gemini" / "config" / "skills" / "project-memory"
-            hermes_link = home / ".hermes" / "skills" / "project-memory"
+            hermes_link = hermes_dir / "skills" / "project-memory"
             agents_link = home / ".agents" / "skills" / "project-memory"
             claude_link = home / ".claude" / "skills" / "project-memory"
 
@@ -598,14 +616,15 @@ class TestPmCli(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             home = root / "home"
+            hermes_dir = test_hermes_home(home)
             repo = root / "my-repo"
-            (home / ".hermes").mkdir(parents=True)
+            hermes_dir.mkdir(parents=True)
             (repo / ".agents" / "skills" / "demo-flow").mkdir(parents=True)
             (repo / ".agents" / "skills" / "demo-flow" / "SKILL.md").write_text(
                 "---\nname: demo-flow\ndescription: Use when running demo flow.\n---\n# Demo\n",
                 encoding="utf-8",
             )
-            cfg = home / ".hermes" / "config.yaml"
+            cfg = hermes_dir / "config.yaml"
             cfg.write_text("skills:\n  trusted_project_dirs:\n    - /some/other/repo\n", encoding="utf-8")
 
             st_missing = run_pm("status", str(repo), home=home)
@@ -637,9 +656,10 @@ class TestDoctorAndUpdate(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             home = root / "home"
+            hermes_dir = test_hermes_home(home)
             repo = root / "my-repo"
-            (home / ".hermes").mkdir(parents=True)
-            (home / ".hermes" / "config.yaml").write_text(
+            hermes_dir.mkdir(parents=True)
+            (hermes_dir / "config.yaml").write_text(
                 f"skills:\n  write_approval: true\n  trusted_project_dirs:\n    - {repo.resolve()}\n",
                 encoding="utf-8",
             )
@@ -671,9 +691,10 @@ class TestDoctorAndUpdate(unittest.TestCase):
             create_dir_link(dangling, gone)
             gone.rmdir()
 
-            # Also install into ~/.hermes without write_approval enabled
-            (home / ".hermes").mkdir(parents=True)
-            create_dir_link(home / ".hermes" / "skills" / "project-memory", SKILL_DIR)
+            # Also install into Hermes home without write_approval enabled
+            hermes_dir = test_hermes_home(home)
+            hermes_dir.mkdir(parents=True)
+            create_dir_link(hermes_dir / "skills" / "project-memory", SKILL_DIR)
 
             doc = run_pm("doctor", home=home)
             self.assertEqual(doc.returncode, 1)
@@ -782,6 +803,264 @@ class TestDoctorAndUpdate(unittest.TestCase):
             stale = run_pm("doctor", home=home, extra_env=env)
             self.assertEqual(stale.returncode, 0, msg=stale.stdout + stale.stderr)
             self.assertIn("differs from bundled asset", stale.stdout)
+
+
+class TestCrossOsAndDualBoot(unittest.TestCase):
+    def test_hermes_home_dir_cross_os_and_env_override(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            win_local = home / "CustomLocal"
+            self.assertEqual(
+                hermes_home_dir(home, platform_name="win32", environ={"LOCALAPPDATA": str(win_local)}),
+                win_local / "hermes",
+            )
+            self.assertEqual(
+                hermes_home_dir(home, platform_name="win32", environ={}),
+                home / "AppData" / "Local" / "hermes",
+            )
+            self.assertEqual(
+                hermes_home_dir(home, platform_name="linux", environ={}),
+                home / ".hermes",
+            )
+            self.assertEqual(
+                hermes_home_dir(home, platform_name="darwin", environ={}),
+                home / ".hermes",
+            )
+            self.assertEqual(
+                hermes_home_dir(home, platform_name="win32", environ={"HERMES_HOME": "~/custom-hermes"}),
+                home / "custom-hermes",
+            )
+
+            # Legacy ~/.hermes detected on Windows when active home is %LOCALAPPDATA%\hermes
+            (home / ".hermes").mkdir()
+            self.assertEqual(
+                legacy_windows_hermes_home(home, platform_name="win32", environ={"LOCALAPPDATA": str(win_local)}),
+                home / ".hermes",
+            )
+            self.assertIsNone(legacy_windows_hermes_home(home, platform_name="linux", environ={}))
+
+    def test_installer_hermes_home_env_and_idempotent_copy_updates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            custom_hermes = root / "portable-hermes"
+            env = {"HERMES_HOME": str(custom_hermes)}
+
+            first = run_installer(home, "--target", "hermes", "--copy", extra_env=env)
+            self.assertEqual(first.returncode, 0, msg=first.stderr)
+            dest = custom_hermes / "skills" / "project-memory"
+            self.assertTrue((dest / "SKILL.md").is_file())
+            self.assertFalse(is_link_or_junction(dest))
+
+            # Second run with identical copy is idempotent OK
+            second = run_installer(home, "--target", "hermes", extra_env=env)
+            self.assertEqual(second.returncode, 0, msg=second.stderr)
+            self.assertIn("already installed (copy)", second.stdout)
+
+            # Modify copied file to make it stale
+            (dest / "README-stale.txt").write_text("drift\n", encoding="utf-8")
+            refused = run_installer(home, "--target", "hermes", extra_env=env)
+            self.assertEqual(refused.returncode, 1)
+            self.assertIn("stale copy", refused.stderr)
+
+            # Re-running with --copy refreshes cleanly
+            updated = run_installer(home, "--target", "hermes", "--copy", extra_env=env)
+            self.assertEqual(updated.returncode, 0, msg=updated.stderr)
+            self.assertIn("UPDATED", updated.stdout)
+            self.assertFalse((dest / "README-stale.txt").exists())
+
+    def test_hermes_trust_windows_yaml_escaping_and_missing_git_check(self) -> None:
+        self.assertEqual(pm._parse_yaml_path_scalar(r'"D:\\Shared\\NewProj"'), r"D:\Shared\NewProj")
+        self.assertEqual(pm._parse_yaml_path_scalar(r"'D:\Shared\NewProj'"), r"D:\Shared\NewProj")
+        self.assertEqual(pm._parse_yaml_path_scalar("/mnt/shared/app  # dual-boot"), "/mnt/shared/app")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            custom_hermes = root / "hermes-home"
+            repo = root / "shared-repo"
+            custom_hermes.mkdir(parents=True)
+            (repo / ".agents" / "skills" / "demo-flow").mkdir(parents=True)
+            (repo / ".agents" / "skills" / "demo-flow" / "SKILL.md").write_text(
+                "---\nname: demo-flow\ndescription: Use when running demo flow.\n---\n# Demo\n",
+                encoding="utf-8",
+            )
+            escaped_repo = str(repo.resolve()).replace("\\", "\\\\")
+            (custom_hermes / "config.yaml").write_text(
+                f'skills:\n  trusted_project_dirs:\n    - "{escaped_repo}"\n',
+                encoding="utf-8",
+            )
+            env = {"HERMES_HOME": str(custom_hermes)}
+
+            st = run_pm("status", str(repo), home=home, extra_env=env)
+            self.assertEqual(st.returncode, 0, msg=st.stderr)
+            self.assertIn("Hermes trust: trusted", st.stdout)
+            self.assertIn("no .git found", st.stdout)
+
+            doc = run_pm("doctor", str(repo), home=home, extra_env=env)
+            self.assertEqual(doc.returncode, 0, msg=doc.stdout + doc.stderr)
+            self.assertIn("Hermes project trust enabled", doc.stdout)
+            self.assertIn("No .git directory found", doc.stdout)
+
+            # Once .git exists, the missing-.git warning disappears
+            (repo / ".git").mkdir()
+            doc_git = run_pm("doctor", str(repo), home=home, extra_env=env)
+            self.assertEqual(doc_git.returncode, 0, msg=doc_git.stdout + doc_git.stderr)
+            self.assertNotIn("No .git directory found", doc_git.stdout)
+
+    def test_pm_wire_copy_mode_sync_stale_and_doctor_healthy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            repo = root / "shared-ntfs-repo"
+            (repo / ".git").mkdir(parents=True)
+            skill_dir = repo / ".agents" / "skills" / "api-be-fe-integration"
+            skill_dir.mkdir(parents=True)
+            skill_md = skill_dir / "SKILL.md"
+            skill_md.write_text(
+                "---\nname: api-be-fe-integration\ndescription: Use when wiring FE to BE.\n---\n# v1\n",
+                encoding="utf-8",
+            )
+
+            dry = run_pm("wire", str(repo), "--copy", "--dry-run", home=home)
+            self.assertEqual(dry.returncode, 0, msg=dry.stderr)
+            self.assertIn("[dry-run] copy (portable copy)", dry.stdout)
+            self.assertFalse((repo / ".claude").exists())
+
+            wired = run_pm("wire", str(repo), "--copy", home=home)
+            self.assertEqual(wired.returncode, 0, msg=wired.stderr)
+            self.assertIn("COPIED (portable copy)", wired.stdout)
+            mirror = repo / ".claude" / "skills" / "api-be-fe-integration"
+            self.assertTrue(mirror.is_dir())
+            self.assertFalse(is_link_or_junction(mirror))
+
+            st_ok = run_pm("status", str(repo), home=home)
+            self.assertEqual(st_ok.returncode, 0, msg=st_ok.stderr)
+            self.assertIn("claude-link: synced (copy)", st_ok.stdout)
+
+            doc_ok = run_pm("doctor", str(repo), home=home)
+            self.assertEqual(doc_ok.returncode, 0, msg=doc_ok.stdout + doc_ok.stderr)
+            self.assertIn("Verdict: HEALTHY", doc_ok.stdout)
+            self.assertIn("synced (copy)", doc_ok.stdout)
+
+            # Edit canonical skill -> detected as stale copy, then refreshed by wire without needing --copy
+            skill_md.write_text(
+                "---\nname: api-be-fe-integration\ndescription: Use when wiring FE to BE.\n---\n# v2\n",
+                encoding="utf-8",
+            )
+            st_stale = run_pm("status", str(repo), home=home)
+            self.assertEqual(st_stale.returncode, 0, msg=st_stale.stderr)
+            self.assertIn("stale (copy", st_stale.stdout)
+
+            refreshed = run_pm("wire", str(repo), home=home)
+            self.assertEqual(refreshed.returncode, 0, msg=refreshed.stderr)
+            self.assertIn("SYNCED [claude]", refreshed.stdout)
+            self.assertIn("# v2", (mirror / "SKILL.md").read_text(encoding="utf-8"))
+
+    def test_links_filesystem_parsers_and_auto_copy_fallback(self) -> None:
+        sample_proc_mounts = (
+            "/dev/nvme0n1p2 / ext4 rw,relatime 0 0\n"
+            "/dev/nvme0n1p4 /mnt/Shared\\040Data fuseblk rw,nosuid 0 0\n"
+            "C:\\134 /mnt/c 9p rw,aname=drvfs;path=C:\\134 0 0\n"
+            "/dev/sdb1 /media/usb exfat rw 0 0\n"
+        )
+        self.assertEqual(_detect_linux_fs(Path("/home/user/proj"), sample_proc_mounts), "ext4")
+        self.assertEqual(_detect_linux_fs(Path("/mnt/Shared Data/proj"), sample_proc_mounts), "fuseblk")
+        self.assertEqual(_detect_linux_fs(Path("/mnt/c/Users/dev"), sample_proc_mounts), "drvfs")
+        self.assertEqual(_detect_linux_fs(Path("/media/usb/repo"), sample_proc_mounts), "exfat")
+
+        sample_macos_mount = (
+            "/dev/disk3s1s1 on / (apfs, sealed, local)\n"
+            "/dev/disk4s1 on /Volumes/SharedDrive (exfat, local, nodev)\n"
+        )
+        self.assertEqual(_detect_macos_fs(Path("/Users/dev/proj"), sample_macos_mount), "apfs")
+        self.assertEqual(_detect_macos_fs(Path("/Volumes/SharedDrive/proj"), sample_macos_mount), "exfat")
+
+        self.assertTrue(is_non_portable_fs("ntfs3", platform_name="linux"))
+        self.assertTrue(is_non_portable_fs("fuseblk", platform_name="linux"))
+        self.assertTrue(is_non_portable_fs("exfat", platform_name="win32"))
+        self.assertFalse(is_non_portable_fs("ext4", platform_name="linux"))
+        self.assertFalse(is_non_portable_fs("ntfs", platform_name="win32"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / ".agents" / "skills" / "demo-flow"
+            src.mkdir(parents=True)
+            (src / "SKILL.md").write_text(
+                "---\nname: demo-flow\ndescription: Use when testing fs fallback.\n---\n# Demo\n",
+                encoding="utf-8",
+            )
+            dest = root / ".claude" / "skills" / "demo-flow"
+            with mock.patch.object(_links, "detect_filesystem_type", return_value="exfat"):
+                mode = create_dir_link(dest, src, link_target_str="../../.agents/skills/demo-flow")
+            self.assertEqual(mode, "copy")
+            self.assertTrue((dest / "SKILL.md").is_file())
+            self.assertFalse(is_link_or_junction(dest))
+
+    def test_git_symlink_stub_detection_and_wire_copy_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            skill_dir = repo / ".agents" / "skills" / "api-flow"
+            skill_dir.mkdir(parents=True)
+            (skill_dir / "SKILL.md").write_text(
+                "---\nname: api-flow\ndescription: Use when testing git stubs.\n---\n# API\n",
+                encoding="utf-8",
+            )
+            stub = repo / ".claude" / "skills" / "api-flow"
+            stub.parent.mkdir(parents=True)
+            stub.write_text("../../.agents/skills/api-flow\n", encoding="utf-8")
+
+            self.assertTrue(is_git_symlink_stub(stub, "../../.agents/skills/api-flow"))
+            state = pm.claude_link_state(repo, "api-flow", skill_dir)
+            self.assertIn("git symlink stub", state)
+
+            # Default wire refuses to overwrite without --copy
+            refused = run_pm("wire", str(repo), "--skip-agents-md")
+            self.assertEqual(refused.returncode, 1)
+            self.assertIn("git symlink stub", refused.stderr)
+
+            # wire --copy cleanly replaces the text stub with a real portable copy
+            fixed = run_pm("wire", str(repo), "--copy", "--skip-agents-md")
+            self.assertEqual(fixed.returncode, 0, msg=fixed.stderr)
+            self.assertIn("replaced git stub", fixed.stdout)
+            self.assertTrue(stub.is_dir())
+            self.assertTrue((stub / "SKILL.md").is_file())
+
+    def test_crlf_lf_normalized_matching_for_files_and_dirs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            dst = root / "dst"
+            src.mkdir()
+            dst.mkdir()
+            (src / "SKILL.md").write_bytes(b"---\nname: test\n---\nHello\nWorld\n")
+            (dst / "SKILL.md").write_bytes(b"---\r\nname: test\r\n---\r\nHello\r\nWorld\r\n")
+            self.assertTrue(file_matches_source(dst / "SKILL.md", src / "SKILL.md"))
+            self.assertTrue(dir_matches_source(dst, src))
+
+            # Binary files still require exact byte equality
+            (src / "bin.dat").write_bytes(b"\x00\x01\r\n")
+            (dst / "bin.dat").write_bytes(b"\x00\x01\n")
+            self.assertFalse(file_matches_source(dst / "bin.dat", src / "bin.dat"))
+            self.assertFalse(dir_matches_source(dst, src))
+
+    def test_doctor_and_status_flag_wrong_case_skill_md(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            bad_dir = repo / ".agents" / "skills" / "case-trap"
+            bad_dir.mkdir(parents=True)
+            (bad_dir / "skill.md").write_text(
+                "---\nname: case-trap\ndescription: Use when checking file casing.\n---\n# Trap\n",
+                encoding="utf-8",
+            )
+            st = run_pm("status", str(repo))
+            self.assertEqual(st.returncode, 1)
+            self.assertIn("wrong-case skill file", st.stderr)
+
+            doc = run_pm("doctor", str(repo))
+            self.assertEqual(doc.returncode, 1)
+            self.assertIn("Wrong-case skill file", doc.stdout)
+            self.assertIn("Verdict: UNHEALTHY", doc.stdout)
 
 
 if __name__ == "__main__":
