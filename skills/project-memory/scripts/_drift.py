@@ -21,6 +21,7 @@ _MAX_HASH_BYTES = 256 * 1024
 
 _META_PREFIXES = (".agents/", ".claude/", ".hermes/", ".git/")
 _META_EXACT = frozenset({".agents", ".claude", ".hermes", ".git"})
+_HARNESS_RULE_FILES = frozenset({"agents.md", "claude.md", "gemini.md"})
 _NOISE_BASENAMES = frozenset(
     {
         "package-lock.json",
@@ -99,6 +100,8 @@ def _is_source_path(rel_posix: str) -> bool:
     if "__pycache__" in parts:
         return False
     base = parts[-1]
+    if base.lower() in _HARNESS_RULE_FILES:
+        return False
     if base in _NOISE_BASENAMES:
         return False
     if Path(base).suffix.lower() in _NOISE_SUFFIXES:
@@ -157,10 +160,11 @@ def _read_state_file(state_path: Path) -> dict[str, Any]:
     return data
 
 
-def _compute_tree_fingerprint(repo: Path, head_sha: str, dirty_entries: list[tuple[str, str]]) -> str:
-    h = hashlib.sha256()
-    h.update(f"head:{head_sha}\n".encode("utf-8"))
+def _hash_dirty_files(repo: Path, dirty_entries: list[tuple[str, str]]) -> dict[str, str]:
+    """Return {rel_posix: hash16} per dirty source file so pre-existing untouched files are ignored."""
+    hashes: dict[str, str] = {}
     for status, rel in sorted(dirty_entries, key=lambda item: (item[1], item[0])):
+        h = hashlib.sha256()
         h.update(f"{status}:{rel}:".encode("utf-8"))
         fpath = repo / rel
         if fpath.is_file() and not fpath.is_symlink():
@@ -174,8 +178,46 @@ def _compute_tree_fingerprint(repo: Path, head_sha: str, dirty_entries: list[tup
                 h.update(b"unreadable")
         else:
             h.update(b"missing-or-dir")
-        h.update(b"\n")
+        hashes[rel] = h.hexdigest()[:16]
+    return hashes
+
+
+def _compute_tree_fingerprint(head_sha: str, file_hashes: dict[str, str]) -> str:
+    h = hashlib.sha256()
+    h.update(f"head:{head_sha}\n".encode("utf-8"))
+    for rel, digest in sorted(file_hashes.items()):
+        h.update(f"{rel}:{digest}\n".encode("utf-8"))
     return h.hexdigest()[:16]
+
+
+def _scan_working_tree(
+    repo: Path, *, deadline: float | None = None
+) -> tuple[list[str], dict[str, str], bool]:
+    porcelain = _git_run(repo, ["status", "--porcelain=v1", "-uall"], deadline=deadline)
+    dirty_entries: list[tuple[str, str]] = []
+    skills_touched = False
+    if porcelain.returncode == 0:
+        for line in porcelain.stdout.splitlines():
+            parsed = _parse_porcelain_line(line)
+            if not parsed:
+                continue
+            st, rel = parsed
+            if _is_skills_path(rel):
+                skills_touched = True
+            elif _is_source_path(rel):
+                dirty_entries.append((st, rel))
+    dirty_files = sorted({rel for _, rel in dirty_entries})
+    file_hashes = _hash_dirty_files(repo, dirty_entries)
+    return dirty_files, file_hashes, skills_touched
+
+
+def has_drift_baseline(repo: Path, *, deadline: float | None = None) -> bool:
+    """Return True if a drift review/baseline entry already exists for this repo."""
+    common_dir = git_common_dir(repo, deadline=deadline)
+    if common_dir is None:
+        return False
+    state = _read_state_file(common_dir / STATE_FILENAME)
+    return isinstance(state.get("repos", {}).get(_norm_repo_key(repo)), dict)
 
 
 def _get_head_sha(repo: Path, *, deadline: float | None = None) -> str:
@@ -303,23 +345,9 @@ def compute_drift(
             "message": msg,
         }
 
-    # Live session mode: working-tree changes + committed drift since local review marker
-    porcelain = _git_run(repo, ["status", "--porcelain=v1", "-uall"], deadline=deadline)
-    dirty_entries: list[tuple[str, str]] = []
-    skills_touched = False
-    if porcelain.returncode == 0:
-        for line in porcelain.stdout.splitlines():
-            parsed = _parse_porcelain_line(line)
-            if not parsed:
-                continue
-            st, rel = parsed
-            if _is_skills_path(rel):
-                skills_touched = True
-            elif _is_source_path(rel):
-                dirty_entries.append((st, rel))
-
-    dirty_files = sorted({rel for _, rel in dirty_entries})
-    fingerprint = _compute_tree_fingerprint(repo, head_sha, dirty_entries)
+    # Live session mode: working-tree per-file delta + committed drift since local review marker
+    dirty_files, file_hashes, skills_touched = _scan_working_tree(repo, deadline=deadline)
+    fingerprint = _compute_tree_fingerprint(head_sha, file_hashes)
 
     common_dir = git_common_dir(repo, deadline=deadline)
     repo_key = _norm_repo_key(repo)
@@ -332,6 +360,15 @@ def compute_drift(
 
     marked_head = str(marked_entry.get("head", "") or "")
     marked_fp = str(marked_entry.get("fingerprint", "") or "")
+    raw_marked_hashes = marked_entry.get("file_hashes")
+    marked_hashes: dict[str, str] | None = raw_marked_hashes if isinstance(raw_marked_hashes, dict) else None
+
+    if marked_hashes is not None:
+        changed_since_mark = sorted(
+            rel for rel, digest in file_hashes.items() if marked_hashes.get(rel) != digest
+        )
+    else:
+        changed_since_mark = list(dirty_files)
 
     baseline = marked_head or _last_skill_commit(repo, deadline=deadline)
     commits, committed_files = _source_commits_since(repo, baseline, deadline=deadline) if baseline else ([], [])
@@ -344,6 +381,8 @@ def compute_drift(
             "head": head_sha,
             "fingerprint": fingerprint,
             "dirty_source_files": dirty_files,
+            "changed_since_mark": changed_since_mark,
+            "has_baseline": marked_hashes is not None,
             "skills_touched": True,
             "source_commits": commits,
             "changed_source_files": committed_files,
@@ -359,6 +398,8 @@ def compute_drift(
             "head": head_sha,
             "fingerprint": fingerprint,
             "dirty_source_files": dirty_files,
+            "changed_since_mark": [],
+            "has_baseline": marked_hashes is not None,
             "skills_touched": False,
             "source_commits": commits,
             "changed_source_files": committed_files,
@@ -366,13 +407,18 @@ def compute_drift(
             "message": "already marked reviewed for current state",
         }
 
-    tree_trigger = len(dirty_files) >= threshold
+    tree_trigger = len(changed_since_mark) >= threshold
     commit_trigger = len(commits) >= threshold or len(committed_files) >= threshold
     needs_review = tree_trigger or commit_trigger
 
     parts: list[str] = []
-    if dirty_files:
-        parts.append(f"{len(dirty_files)} modified source file(s) in working tree")
+    if changed_since_mark:
+        if marked_hashes is not None and len(changed_since_mark) != len(dirty_files):
+            parts.append(
+                f"{len(changed_since_mark)} changed source file(s) since last mark ({len(dirty_files)} total dirty)"
+            )
+        else:
+            parts.append(f"{len(changed_since_mark)} modified source file(s) in working tree")
     if commits:
         parts.append(f"{len(commits)} source commit(s) since last audit")
     if needs_review:
@@ -389,6 +435,8 @@ def compute_drift(
         "head": head_sha,
         "fingerprint": fingerprint,
         "dirty_source_files": dirty_files,
+        "changed_since_mark": changed_since_mark,
+        "has_baseline": marked_hashes is not None,
         "skills_touched": False,
         "source_commits": commits,
         "changed_source_files": committed_files,
@@ -397,22 +445,28 @@ def compute_drift(
     }
 
 
-def mark_drift_reviewed(repo: Path) -> dict[str, Any]:
-    """Persist current HEAD and working-tree fingerprint into shared .git state keyed by repo path."""
-    common_dir = git_common_dir(repo)
+def mark_drift_reviewed(repo: Path, *, deadline: float | None = None) -> dict[str, Any]:
+    """Persist current HEAD, fingerprint, and per-file hashes into shared .git state keyed by repo path."""
+    common_dir = git_common_dir(repo, deadline=deadline)
     if common_dir is None:
         raise RuntimeError(f"Not a git repository: {repo}")
-    info = compute_drift(repo, threshold=1, ci_mode=False)
-    if info.get("status") in ("no_git", "not_a_git_repo", "dubious_ownership"):
-        raise RuntimeError(str(info.get("message") or "unable to read git state"))
+    inside = _git_run(repo, ["rev-parse", "--is-inside-work-tree"], deadline=deadline)
+    if inside.returncode != 0:
+        detail = (inside.stderr or "").strip() or "not a git repository"
+        raise RuntimeError(detail)
+
+    head_sha = _get_head_sha(repo, deadline=deadline)
+    dirty_files, file_hashes, _ = _scan_working_tree(repo, deadline=deadline)
+    fingerprint = _compute_tree_fingerprint(head_sha, file_hashes)
 
     state_path = common_dir / STATE_FILENAME
     state = _read_state_file(state_path)
     repos = state.setdefault("repos", {})
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     entry = {
-        "head": info.get("head", ""),
-        "fingerprint": info.get("fingerprint", ""),
+        "head": head_sha,
+        "fingerprint": fingerprint,
+        "file_hashes": file_hashes,
         "marked_at": now_iso,
     }
     repos[_norm_repo_key(repo)] = entry
@@ -421,7 +475,7 @@ def mark_drift_reviewed(repo: Path) -> dict[str, Any]:
         "state_file": str(state_path),
         "head": entry["head"],
         "fingerprint": entry["fingerprint"],
-        "dirty_count": len(info.get("dirty_source_files", [])),
+        "dirty_count": len(dirty_files),
         "marked_at": now_iso,
     }
 
@@ -429,7 +483,10 @@ def mark_drift_reviewed(repo: Path) -> dict[str, Any]:
 def _detect_hook_dialect(payload: dict[str, Any], requested: str) -> str | None:
     if requested != "auto":
         return requested
-    if any(k in payload for k in ("continuationActive", "terminationReason", "hookEventName", "workspacePaths")):
+    if any(
+        k in payload
+        for k in ("continuationActive", "terminationReason", "hookEventName", "workspacePaths", "executionNum")
+    ):
         return "antigravity"
     if "stop_hook_active" in payload or "transcript_path" in payload:
         return "claude"
@@ -461,21 +518,6 @@ def run_hook(
         if dialect is None:
             return {}
 
-        # Loop & non-normal-stop guards
-        if dialect == "claude":
-            if payload.get("stop_hook_active"):
-                return {}
-        elif dialect == "antigravity":
-            if payload.get("continuationActive"):
-                return {}
-            term = payload.get("terminationReason")
-            if term and term != "NO_TOOL_CALL":
-                return {}
-        elif dialect == "hermes":
-            extra = payload.get("extra") if isinstance(payload.get("extra"), dict) else {}
-            if extra.get("stop_hook_active") or int(extra.get("retry_count") or 0) > 0:
-                return {}
-
         if repo_override is not None:
             repo = repo_override.resolve()
         else:
@@ -484,6 +526,37 @@ def run_hook(
                 cwd_val = str(payload["workspacePaths"][0])
             repo = Path(cwd_val).resolve() if cwd_val else Path.cwd().resolve()
 
+        # Loop & non-normal-stop guards (auto-mark on normal continuation outside sandbox)
+        if dialect == "claude":
+            if payload.get("stop_hook_active"):
+                if repo.is_dir():
+                    try:
+                        mark_drift_reviewed(repo, deadline=deadline)
+                    except BaseException:
+                        pass
+                return {}
+        elif dialect == "antigravity":
+            term = payload.get("terminationReason")
+            is_continuation = bool(payload.get("continuationActive")) or int(payload.get("executionNum") or 0) > 0
+            if is_continuation:
+                if (not term or term == "NO_TOOL_CALL") and repo.is_dir():
+                    try:
+                        mark_drift_reviewed(repo, deadline=deadline)
+                    except BaseException:
+                        pass
+                return {}
+            if term and term != "NO_TOOL_CALL":
+                return {}
+        elif dialect == "hermes":
+            extra = payload.get("extra") if isinstance(payload.get("extra"), dict) else {}
+            if extra.get("stop_hook_active") or int(extra.get("retry_count") or 0) > 0:
+                if repo.is_dir():
+                    try:
+                        mark_drift_reviewed(repo, deadline=deadline)
+                    except BaseException:
+                        pass
+                return {}
+
         if not repo.is_dir():
             return {}
 
@@ -491,17 +564,19 @@ def run_hook(
         if not info.get("needs_review"):
             return {}
 
-        py_cmd = "python" if os.name == "nt" else "python3"
-        pm_hint = (
-            "%USERPROFILE%\\.agents\\skills\\project-memory\\scripts\\pm.py"
-            if os.name == "nt"
-            else "~/.agents/skills/project-memory/scripts/pm.py"
-        )
+        # Harness-independent loop guard: mark immediately on nudge outside sandbox so Stop #2
+        # exits {} even if a harness omits continuationActive / executionNum / stop_hook_active.
+        try:
+            mark_drift_reviewed(repo, deadline=deadline)
+        except BaseException:
+            pass
+
         msg = (
             f"project-memory: {info['message']}. "
-            "Check if reusable workflow or pitfall knowledge should be saved: "
-            "run `/project-memory save` (or `/project-memory audit`), show the status banner and diff, "
-            f"then run `{py_cmd} {pm_hint} drift --mark` (or run `--mark` directly if changes are trivial)."
+            "Review if reusable workflow or pitfall knowledge should be saved: "
+            "run `/project-memory save` (or `/project-memory audit`) and show the status banner and diff. "
+            "If changes are trivial or one-off, reply normally "
+            "(drift is already marked for this review pass — no manual `pm.py drift --mark` needed)."
         )
         if dialect == "claude":
             return {"decision": "block", "reason": msg}
