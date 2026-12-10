@@ -22,6 +22,7 @@ from _drift import (  # noqa: E402
     DEFAULT_DRIFT_THRESHOLD,
     DEFAULT_HOOK_TIMEOUT,
     compute_drift,
+    has_drift_baseline,
     mark_drift_reviewed,
     run_hook,
     wire_antigravity_hook,
@@ -52,8 +53,8 @@ AGENTS_MD_SNIPPET = (
     "## Project Memory\n\n"
     "Before reporting a task complete after modifying 2+ source files or resolving a "
     "non-trivial workflow, integration, or repeated debugging trap: run "
-    "`/project-memory save` (or `/project-memory audit`), show the `project-memory:` "
-    "status banner and diff for review, and mark drift reviewed with `pm.py drift --mark`.\n"
+    "`/project-memory save` (or `/project-memory audit`) and show the `project-memory:` "
+    "status banner and diff for review.\n"
 )
 
 
@@ -589,6 +590,16 @@ def cmd_wire(
                 status = 1
             else:
                 print(f"WIRED [hooks:{target_h}] {h_msg}")
+        if not dry_run and not has_drift_baseline(repo):
+            try:
+                base = mark_drift_reviewed(repo)
+            except (RuntimeError, OSError):
+                pass
+            else:
+                print(
+                    f"BASELINE [drift] recorded current working tree ({base['dirty_count']} dirty source file(s)) "
+                    "so pre-existing files do not trigger false drift"
+                )
         if not ht.startswith("n/a"):
             print(
                 f'NOTE  [hermes] for scheduled repo audits, run: hermes cron add --workdir {repo} '
@@ -639,13 +650,16 @@ def cmd_drift(
         print(f"Repo: {repo}")
         print(f"Mode: {info.get('mode', 'ci' if ci_mode else 'live')}")
         print(f"Status: {str(info.get('status', 'unknown')).upper()} — {info.get('message', '')}")
+        changed = info.get("changed_since_mark")
         dirty_files = info.get("dirty_source_files") or []
-        if dirty_files:
-            print(f"Dirty source files ({len(dirty_files)}):")
-            for path in dirty_files[:10]:
+        shown_files = changed if (info.get("has_baseline") and changed is not None) else dirty_files
+        if shown_files:
+            label = "Changed source files since last mark" if info.get("has_baseline") else "Dirty source files"
+            print(f"{label} ({len(shown_files)}):")
+            for path in shown_files[:10]:
                 print(f"  - {path}")
-            if len(dirty_files) > 10:
-                print(f"  ... (+{len(dirty_files) - 10} more)")
+            if len(shown_files) > 10:
+                print(f"  ... (+{len(shown_files) - 10} more)")
         commits = info.get("source_commits") or []
         if commits:
             print(f"Source commits since last audit ({len(commits)}):")
