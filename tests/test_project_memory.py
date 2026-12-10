@@ -6,7 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -720,7 +720,8 @@ class TestDoctorAndUpdate(unittest.TestCase):
             git(bare, "init", "--bare", "-b", "v1")
             work1.mkdir()
             git(work1, "init", "-b", "v1")
-            shutil.copytree(SKILL_DIR, work1 / "skills" / "project-memory")
+            (work1 / ".gitignore").write_text("__pycache__/\n*.pyc\n", encoding="utf-8")
+            shutil.copytree(SKILL_DIR, work1 / "skills" / "project-memory", ignore=_links.COPY_IGNORE)
             skill_md_1 = work1 / "skills" / "project-memory" / "SKILL.md"
             skill_md_1.write_text(
                 re.sub(r"version:\s*\S+", "version: 1.0.9", skill_md_1.read_text(encoding="utf-8"), count=1),
@@ -968,6 +969,7 @@ class TestCrossOsAndDualBoot(unittest.TestCase):
             "/dev/sdb1 /media/usb exfat rw 0 0\n"
         )
         self.assertEqual(_detect_linux_fs(Path("/home/user/proj"), sample_proc_mounts), "ext4")
+        self.assertEqual(_detect_linux_fs(PureWindowsPath("/home/user/proj"), sample_proc_mounts), "ext4")
         self.assertEqual(_detect_linux_fs(Path("/mnt/Shared Data/proj"), sample_proc_mounts), "fuseblk")
         self.assertEqual(_detect_linux_fs(Path("/mnt/c/Users/dev"), sample_proc_mounts), "drvfs")
         self.assertEqual(_detect_linux_fs(Path("/media/usb/repo"), sample_proc_mounts), "exfat")
@@ -977,6 +979,7 @@ class TestCrossOsAndDualBoot(unittest.TestCase):
             "/dev/disk4s1 on /Volumes/SharedDrive (exfat, local, nodev)\n"
         )
         self.assertEqual(_detect_macos_fs(Path("/Users/dev/proj"), sample_macos_mount), "apfs")
+        self.assertEqual(_detect_macos_fs(PureWindowsPath("/Users/dev/proj"), sample_macos_mount), "apfs")
         self.assertEqual(_detect_macos_fs(Path("/Volumes/SharedDrive/proj"), sample_macos_mount), "exfat")
 
         self.assertTrue(is_non_portable_fs("ntfs3", platform_name="linux"))

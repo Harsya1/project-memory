@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from pathlib import Path
+from pathlib import Path, PurePath
 
 FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 
@@ -133,7 +133,7 @@ def _match_longest_mount(target_str: str, entries: list[tuple[str, str]]) -> str
     return best_fs
 
 
-def _detect_linux_fs(target: Path, mounts_text: str | None = None) -> str | None:
+def _detect_linux_fs(target: PurePath, mounts_text: str | None = None) -> str | None:
     if mounts_text is None:
         try:
             mounts_text = Path("/proc/mounts").read_text(encoding="utf-8", errors="replace")
@@ -150,10 +150,10 @@ def _detect_linux_fs(target: Path, mounts_text: str | None = None) -> str | None
         if fs_type == "9p" and "drvfs" in opts:
             fs_type = "drvfs"
         entries.append((mp, fs_type))
-    return _match_longest_mount(str(target), entries)
+    return _match_longest_mount(target.as_posix(), entries)
 
 
-def _detect_macos_fs(target: Path, mount_output: str | None = None) -> str | None:
+def _detect_macos_fs(target: PurePath, mount_output: str | None = None) -> str | None:
     if mount_output is None:
         try:
             res = subprocess.run(["mount"], capture_output=True, text=True, check=False)
@@ -167,7 +167,7 @@ def _detect_macos_fs(target: Path, mount_output: str | None = None) -> str | Non
         m = _MACOS_MOUNT_RE.match(line)
         if m:
             entries.append((m.group(1), m.group(2).strip().lower()))
-    return _match_longest_mount(str(target), entries)
+    return _match_longest_mount(target.as_posix(), entries)
 
 
 def _detect_windows_fs(target: Path) -> str | None:
