@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import shutil
@@ -17,6 +18,15 @@ SKILL_NAME = "project-memory"
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from _drift import (  # noqa: E402
+    DEFAULT_DRIFT_THRESHOLD,
+    DEFAULT_HOOK_TIMEOUT,
+    compute_drift,
+    mark_drift_reviewed,
+    run_hook,
+    wire_antigravity_hook,
+    wire_claude_hook,
+)
 from _links import (  # noqa: E402
     create_dir_link,
     detect_filesystem_type,
@@ -40,10 +50,16 @@ OPENCODE_CMD_SRC = SKILL_DIR / "assets" / "opencode-command.md"
 
 AGENTS_MD_SNIPPET = (
     "## Project Memory\n\n"
-    "After solving a non-trivial workflow, integration, or repeated correction, "
-    "use `/project-memory save` (or `/project-memory audit`) to update `.agents/skills/` "
-    "and show the status banner and diff for review.\n"
+    "Before reporting a task complete after modifying 2+ source files or resolving a "
+    "non-trivial workflow, integration, or repeated debugging trap: run "
+    "`/project-memory save` (or `/project-memory audit`), show the `project-memory:` "
+    "status banner and diff for review, and mark drift reviewed with `pm.py drift --mark`.\n"
 )
+
+
+def is_meta_repo(repo: Path) -> bool:
+    """True when repo is the project-memory distribution repo itself."""
+    return (repo / "skills" / SKILL_NAME / "SKILL.md").is_file()
 
 
 def read_skill_version(skill_md: Path) -> str:
@@ -169,7 +185,9 @@ def gitignore_status(repo: Path) -> str:
         check=False,
     )
     if chk.returncode == 0:
-        return "ignored (.agents/skills is gitignored)"
+        if is_meta_repo(repo):
+            return "ignored (.agents/skills is gitignored; expected for meta-repo distribution)"
+        return "ignored (.agents/skills is gitignored; un-ignore to share skills and enable pm.py drift --ci)"
     if chk.returncode == 1:
         return "trackable"
     return "unknown"
@@ -436,6 +454,7 @@ def cmd_wire(
     skip_agents_md: bool,
     trust_hermes: bool,
     copy_mode: bool = False,
+    hooks: str | None = None,
 ) -> int:
     skills, _ = discover_skills(repo)
     status = 0
@@ -545,11 +564,115 @@ def cmd_wire(
     else:
         print(f"NOTE  [hermes] project not trusted yet — run: hermes skills trust {repo} (or re-run wire with --trust-hermes)")
 
+    if hooks is not None:
+        if hooks == "auto":
+            hook_targets = ["antigravity"] if skip_claude else ["antigravity", "claude"]
+        else:
+            hook_targets = [h.strip().lower() for h in hooks.split(",") if h.strip()]
+        valid_hooks = {"antigravity", "claude"}
+        for target_h in hook_targets:
+            if target_h not in valid_hooks:
+                print(
+                    f"ERROR [hooks] unknown target {target_h!r} (expected: antigravity, claude)",
+                    file=sys.stderr,
+                )
+                status = 1
+                continue
+            wire_fn = wire_antigravity_hook if target_h == "antigravity" else wire_claude_hook
+            h_state, h_msg = wire_fn(repo, Path(__file__), dry_run=dry_run)
+            if h_state == "ok":
+                print(f"OK    [hooks:{target_h}] {h_msg}")
+            elif h_state == "dry-run":
+                print(f"[dry-run] [hooks:{target_h}] {h_msg}")
+            elif h_state == "error":
+                print(f"ERROR [hooks:{target_h}] {h_msg}", file=sys.stderr)
+                status = 1
+            else:
+                print(f"WIRED [hooks:{target_h}] {h_msg}")
+        if not ht.startswith("n/a"):
+            print(
+                f'NOTE  [hermes] for scheduled repo audits, run: hermes cron add --workdir {repo} '
+                '--schedule "0 18 * * 1-5" --message "Run /project-memory audit"'
+            )
+
     gi = gitignore_status(repo)
     if gi.startswith("ignored"):
-        print("NOTE  .agents/skills is gitignored; skills remain local-only unless un-ignored in .gitignore.")
+        if is_meta_repo(repo):
+            print("NOTE  .agents/skills is gitignored (expected for meta-repo distribution).")
+        else:
+            print(
+                "NOTE  .agents/skills is gitignored; un-ignore .agents/skills/ in .gitignore "
+                "to share skills across machines and enable pm.py drift --ci."
+            )
 
     return status
+
+
+def cmd_drift(
+    repo: Path,
+    *,
+    threshold: int,
+    mark: bool,
+    ci_mode: bool,
+    fail_on_drift: bool,
+    as_json: bool,
+) -> int:
+    if mark:
+        try:
+            res = mark_drift_reviewed(repo)
+        except (RuntimeError, OSError) as exc:
+            print(f"ERROR [drift] {exc}", file=sys.stderr)
+            return 1
+        if as_json:
+            print(json.dumps(res, indent=2))
+        else:
+            short_head = res["head"][:7] if res["head"] else "unborn"
+            print(
+                f"MARKED [drift] {repo} (head: {short_head}, dirty source files: {res['dirty_count']})"
+            )
+        return 0
+
+    info = compute_drift(repo, threshold=threshold, ci_mode=ci_mode)
+    if as_json:
+        print(json.dumps(info, indent=2))
+    else:
+        print(f"Repo: {repo}")
+        print(f"Mode: {info.get('mode', 'ci' if ci_mode else 'live')}")
+        print(f"Status: {str(info.get('status', 'unknown')).upper()} — {info.get('message', '')}")
+        dirty_files = info.get("dirty_source_files") or []
+        if dirty_files:
+            print(f"Dirty source files ({len(dirty_files)}):")
+            for path in dirty_files[:10]:
+                print(f"  - {path}")
+            if len(dirty_files) > 10:
+                print(f"  ... (+{len(dirty_files) - 10} more)")
+        commits = info.get("source_commits") or []
+        if commits:
+            print(f"Source commits since last audit ({len(commits)}):")
+            for line in commits[:10]:
+                print(f"  - {line}")
+            if len(commits) > 10:
+                print(f"  ... (+{len(commits) - 10} more)")
+    if fail_on_drift and info.get("needs_review"):
+        return 1
+    return 0
+
+
+def cmd_hook(repo_arg: str | None, *, harness: str, threshold: int, timeout: float) -> int:
+    try:
+        stdin_text = sys.stdin.read() if not sys.stdin.isatty() else ""
+        repo_override = Path(repo_arg).resolve() if repo_arg else None
+        result = run_hook(
+            stdin_text,
+            repo_override=repo_override,
+            harness=harness,
+            threshold=threshold,
+            timeout=timeout,
+        )
+        print(json.dumps(result))
+    except BaseException:
+        print("{}")
+    return 0
 
 
 def opencode_config_dir(home: Path) -> Path:
@@ -838,6 +961,48 @@ def main(argv: list[str] | None = None) -> int:
     p_wire.add_argument("--skip-claude", action="store_true", help="Skip creating .claude/skills links.")
     p_wire.add_argument("--skip-agents-md", action="store_true", help="Skip creating/updating AGENTS.md.")
     p_wire.add_argument("--trust-hermes", action="store_true", help="Explicitly run 'hermes skills trust <repo>'.")
+    p_wire.add_argument(
+        "--hooks",
+        nargs="?",
+        const="auto",
+        default=None,
+        metavar="TARGETS",
+        help="Opt-in: wire deterministic Stop hooks into .agents/hooks.json and/or .claude/settings.json (comma-separated: antigravity,claude).",
+    )
+
+    p_drift = sub.add_parser("drift", help="Detect source drift since last skill review/audit (live or CI mode).")
+    p_drift.add_argument("repo", nargs="?", default=".", help="Target repository path (default: current dir).")
+    p_drift.add_argument(
+        "--threshold",
+        type=int,
+        default=DEFAULT_DRIFT_THRESHOLD,
+        help=f"Minimum source files/commits to trigger drift (default: {DEFAULT_DRIFT_THRESHOLD}).",
+    )
+    p_drift.add_argument("--mark", action="store_true", help="Mark current HEAD and working tree as reviewed.")
+    p_drift.add_argument("--ci", action="store_true", help="Use Git-history baseline (.agents/skills/) for CI checks.")
+    p_drift.add_argument("--fail-on-drift", action="store_true", help="Exit 1 when drift exceeds threshold.")
+    p_drift.add_argument("--json", action="store_true", help="Emit machine-readable JSON output.")
+
+    p_hook = sub.add_parser("hook", help="Fail-open lifecycle hook adapter for Antigravity, Claude Code, and Hermes.")
+    p_hook.add_argument("repo", nargs="?", default=None, help="Optional target repository path (defaults to payload cwd).")
+    p_hook.add_argument(
+        "--harness",
+        choices=("auto", "antigravity", "claude", "hermes"),
+        default="auto",
+        help="Harness JSON dialect (default: auto-detect from stdin).",
+    )
+    p_hook.add_argument(
+        "--threshold",
+        type=int,
+        default=DEFAULT_DRIFT_THRESHOLD,
+        help=f"Minimum source files/commits to nudge (default: {DEFAULT_DRIFT_THRESHOLD}).",
+    )
+    p_hook.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_HOOK_TIMEOUT,
+        help=f"Internal execution time budget in seconds before fail-open (default: {DEFAULT_HOOK_TIMEOUT}).",
+    )
 
     p_doctor = sub.add_parser("doctor", help="Run HEALTHY/UNHEALTHY diagnostics on runtime, global links, and repo.")
     p_doctor.add_argument("repo", nargs="?", default=None, help="Optional target repository path to inspect.")
@@ -850,6 +1015,14 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "update":
         return cmd_update(check_only=args.check, branch_override=args.branch)
+
+    if args.command == "hook":
+        return cmd_hook(
+            args.repo,
+            harness=args.harness,
+            threshold=args.threshold,
+            timeout=args.timeout,
+        )
 
     if args.command == "doctor":
         target_repo: Path | None = None
@@ -869,6 +1042,15 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "status":
         return cmd_status(repo)
+    if args.command == "drift":
+        return cmd_drift(
+            repo,
+            threshold=args.threshold,
+            mark=args.mark,
+            ci_mode=args.ci,
+            fail_on_drift=args.fail_on_drift,
+            as_json=args.json,
+        )
     return cmd_wire(
         repo,
         dry_run=args.dry_run,
@@ -876,6 +1058,7 @@ def main(argv: list[str] | None = None) -> int:
         skip_agents_md=args.skip_agents_md,
         trust_hermes=args.trust_hermes,
         copy_mode=args.copy,
+        hooks=args.hooks,
     )
 
 
