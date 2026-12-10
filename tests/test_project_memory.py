@@ -1126,10 +1126,17 @@ class TestDriftAndHooks(unittest.TestCase):
             self.assertFalse(after_mark["needs_review"])
             self.assertIn("marked reviewed", after_mark["message"])
 
-            # Editing one of the already-dirty files changes content fingerprint -> triggers again
+            # Editing only 1 of the already-dirty files stays below threshold (delta = 1)
             (repo / "src" / "b.py").write_text("b = 30\n", encoding="utf-8")
-            edited_again = json.loads(run_pm("drift", str(repo), "--json").stdout)
-            self.assertTrue(edited_again["needs_review"])
+            one_delta = json.loads(run_pm("drift", str(repo), "--json").stdout)
+            self.assertFalse(one_delta["needs_review"])
+            self.assertEqual(one_delta["changed_since_mark"], ["src/b.py"])
+
+            # Editing a 2nd source file reaches threshold -> triggers again
+            (repo / "src" / "a.py").write_text("a = 30\n", encoding="utf-8")
+            two_delta = json.loads(run_pm("drift", str(repo), "--json").stdout)
+            self.assertTrue(two_delta["needs_review"])
+            self.assertEqual(two_delta["changed_since_mark"], ["src/a.py", "src/b.py"])
 
     def test_drift_ci_chicken_and_egg_regression_and_untracked_graceful(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1205,63 +1212,118 @@ class TestDriftAndHooks(unittest.TestCase):
 
     def test_hook_claude_antigravity_hermes_dialects_loop_guards_and_fail_open(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp) / "hook-repo"
-            self._init_repo(repo)
-            (repo / "src" / "a.py").write_text("a = 42\n", encoding="utf-8")
-            (repo / "src" / "b.py").write_text("b = 43\n", encoding="utf-8")
+            root = Path(tmp)
 
-            # Claude Code: stop_hook_active=false -> blocks with reason including drift --mark
-            claude_in = json.dumps({"stop_hook_active": False, "cwd": str(repo)})
+            # 1) Claude Code: nudge -> loop guard auto-marks -> next fresh turn is clean {}
+            repo_c = root / "claude-repo"
+            self._init_repo(repo_c)
+            (repo_c / "src" / "a.py").write_text("a = 42\n", encoding="utf-8")
+            (repo_c / "src" / "b.py").write_text("b = 43\n", encoding="utf-8")
+
+            claude_in = json.dumps({"stop_hook_active": False, "cwd": str(repo_c)})
             res_claude = run_pm("hook", stdin_text=claude_in)
             self.assertEqual(res_claude.returncode, 0, msg=res_claude.stderr)
             out_claude = json.loads(res_claude.stdout)
             self.assertEqual(out_claude.get("decision"), "block")
-            self.assertIn("drift --mark", out_claude.get("reason", ""))
+            self.assertIn("/project-memory save", out_claude.get("reason", ""))
+            self.assertIn("already marked", out_claude.get("reason", ""))
 
-            # Claude Code loop guard: stop_hook_active=true -> {}
-            claude_loop = json.dumps({"stop_hook_active": True, "cwd": str(repo)})
+            claude_loop = json.dumps({"stop_hook_active": True, "cwd": str(repo_c)})
             res_claude_loop = run_pm("hook", stdin_text=claude_loop)
             self.assertEqual(res_claude_loop.returncode, 0)
             self.assertEqual(json.loads(res_claude_loop.stdout), {})
 
-            # Antigravity: continuationActive=false & NO_TOOL_CALL -> {"decision": "continue", "reason": ...}
-            agy_in = json.dumps(
-                {"continuationActive": False, "terminationReason": "NO_TOOL_CALL", "cwd": str(repo)}
+            # Next fresh turn with no new edits must NOT re-nag (marked on nudge / continuation)
+            res_claude_next = run_pm("hook", stdin_text=claude_in)
+            self.assertEqual(res_claude_next.returncode, 0)
+            self.assertEqual(json.loads(res_claude_next.stdout), {})
+
+            # 2) Antigravity: USER_CANCELED does not mark; missing continuationActive still never loops
+            repo_a = root / "agy-repo"
+            self._init_repo(repo_a)
+            (repo_a / "src" / "a.py").write_text("a = 50\n", encoding="utf-8")
+            (repo_a / "src" / "b.py").write_text("b = 51\n", encoding="utf-8")
+
+            agy_cancel = json.dumps(
+                {"continuationActive": False, "terminationReason": "USER_CANCELED", "cwd": str(repo_a)}
             )
-            res_agy = run_pm("hook", stdin_text=agy_in)
+            self.assertEqual(json.loads(run_pm("hook", stdin_text=agy_cancel).stdout), {})
+
+            # Payload WITHOUT continuationActive or executionNum (matches real CLI quirk)
+            agy_minimal = json.dumps({"terminationReason": "NO_TOOL_CALL", "cwd": str(repo_a)})
+            res_agy = run_pm("hook", stdin_text=agy_minimal)
             self.assertEqual(res_agy.returncode, 0, msg=res_agy.stderr)
             out_agy = json.loads(res_agy.stdout)
             self.assertEqual(set(out_agy.keys()), {"decision", "reason"})
             self.assertEqual(out_agy["decision"], "continue")
-            self.assertIn("drift --mark", out_agy["reason"])
+            self.assertIn("already marked", out_agy["reason"])
 
-            # Antigravity loop guard & cancel guard -> {}
-            for payload in (
-                {"continuationActive": True, "terminationReason": "NO_TOOL_CALL", "cwd": str(repo)},
-                {"continuationActive": False, "terminationReason": "USER_CANCELED", "cwd": str(repo)},
-            ):
-                r = run_pm("hook", stdin_text=json.dumps(payload))
-                self.assertEqual(r.returncode, 0)
-                self.assertEqual(json.loads(r.stdout), {})
+            # Repeating the exact same minimal payload MUST return {} (mark-on-nudge prevents loops)
+            self.assertEqual(json.loads(run_pm("hook", stdin_text=agy_minimal).stdout), {})
 
-            # Hermes pre_verify dialect -> {"action": "continue", "message": ...}
+            # executionNum > 0 without continuationActive also guards and auto-marks cleanly
+            (repo_a / "src" / "a.py").write_text("a = 52\n", encoding="utf-8")
+            (repo_a / "src" / "b.py").write_text("b = 53\n", encoding="utf-8")
+            agy_exec = json.dumps({"executionNum": 1, "terminationReason": "NO_TOOL_CALL", "cwd": str(repo_a)})
+            self.assertEqual(json.loads(run_pm("hook", stdin_text=agy_exec).stdout), {})
+            self.assertEqual(json.loads(run_pm("hook", stdin_text=agy_minimal).stdout), {})
+
+            # 3) Hermes pre_verify dialect -> {"action": "continue", "message": ...}
+            repo_h = root / "hermes-repo"
+            self._init_repo(repo_h)
+            (repo_h / "src" / "a.py").write_text("a = 60\n", encoding="utf-8")
+            (repo_h / "src" / "b.py").write_text("b = 61\n", encoding="utf-8")
+
             hermes_in = json.dumps(
-                {"hook_event_name": "pre_verify", "cwd": str(repo), "profile": "default", "extra": {}}
+                {"hook_event_name": "pre_verify", "cwd": str(repo_h), "profile": "default", "extra": {}}
             )
             res_hermes = run_pm("hook", stdin_text=hermes_in)
             self.assertEqual(res_hermes.returncode, 0, msg=res_hermes.stderr)
             out_hermes = json.loads(res_hermes.stdout)
             self.assertEqual(out_hermes.get("action"), "continue")
-            self.assertIn("drift --mark", out_hermes.get("message", ""))
+            self.assertIn("/project-memory save", out_hermes.get("message", ""))
 
-            # Fail-open on malformed JSON or nonexistent directory
+            # 4) Fail-open on malformed JSON or nonexistent directory
             bad_json = run_pm("hook", stdin_text="{not-valid-json")
             self.assertEqual(bad_json.returncode, 0)
             self.assertEqual(json.loads(bad_json.stdout), {})
 
-            missing_dir = run_pm("hook", str(repo / "does-not-exist"), "--harness", "claude", stdin_text="{}")
+            missing_dir = run_pm("hook", str(root / "does-not-exist"), "--harness", "claude", stdin_text="{}")
             self.assertEqual(missing_dir.returncode, 0)
             self.assertEqual(json.loads(missing_dir.stdout), {})
+
+    def test_drift_per_file_delta_ignores_preexisting_untracked_and_harness_rules(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            repo = root / "dirty-target"
+            self._init_repo(repo)
+
+            # Simulate real repo with pre-existing untracked docs/reports
+            for idx in range(5):
+                (repo / f"REPORT_{idx}.md").write_text(f"# Report {idx}\n", encoding="utf-8")
+
+            # wire --hooks automatically seeds baseline so pre-existing files don't trigger false drift
+            wired = run_pm("wire", str(repo), "--hooks", "antigravity", "--skip-claude", home=home)
+            self.assertEqual(wired.returncode, 0, msg=wired.stderr)
+            self.assertIn("BASELINE [drift]", wired.stdout)
+
+            # Harness instruction files (AGENTS.md, CLAUDE.md, GEMINI.md) + 1 source file edit -> no drift
+            (repo / "CLAUDE.md").write_text("# Claude rules\n", encoding="utf-8")
+            (repo / "GEMINI.md").write_text("# Gemini rules\n", encoding="utf-8")
+            (repo / "src" / "a.py").write_text("a = 101\n", encoding="utf-8")
+            one = json.loads(run_pm("drift", str(repo), "--json").stdout)
+            self.assertFalse(one["needs_review"])
+            self.assertEqual(one["changed_since_mark"], ["src/a.py"])
+            self.assertNotIn("AGENTS.md", one["dirty_source_files"])
+            self.assertNotIn("CLAUDE.md", one["dirty_source_files"])
+            self.assertNotIn("GEMINI.md", one["dirty_source_files"])
+
+            # Editing a 2nd source file triggers drift cleanly
+            (repo / "src" / "b.py").write_text("b = 102\n", encoding="utf-8")
+            two = json.loads(run_pm("drift", str(repo), "--json").stdout)
+            self.assertTrue(two["needs_review"])
+            self.assertEqual(two["changed_since_mark"], ["src/a.py", "src/b.py"])
 
     def test_wire_hooks_non_destructive_merge_idempotent_dry_run_and_refuses_corrupt_json(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
