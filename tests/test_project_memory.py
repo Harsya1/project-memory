@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import shutil
@@ -69,9 +70,11 @@ def run_pm(
     home: Path | None = None,
     pm_script: Path = PM_CLI,
     extra_env: dict[str, str] | None = None,
+    stdin_text: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, str(pm_script), *args],
+        input=stdin_text,
         capture_output=True,
         text=True,
         env=make_home_env(home, extra_env),
@@ -458,7 +461,7 @@ class TestInstaller(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(ver.returncode, 0, msg=ver.stderr)
-            self.assertIn("project-memory 1.1.1", ver.stdout)
+            self.assertIn("project-memory 1.1.2", ver.stdout)
 
             dry = subprocess.run(
                 ["bash", str(INSTALLER_SH), "--dry-run"],
@@ -1061,6 +1064,258 @@ class TestCrossOsAndDualBoot(unittest.TestCase):
             self.assertEqual(doc.returncode, 1)
             self.assertIn("Wrong-case skill file", doc.stdout)
             self.assertIn("Verdict: UNHEALTHY", doc.stdout)
+
+
+class TestDriftAndHooks(unittest.TestCase):
+    def _git(self, cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+        res = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, msg=f"git {args} failed: {res.stderr}")
+        return res
+
+    def _init_repo(self, repo: Path) -> None:
+        repo.mkdir(parents=True, exist_ok=True)
+        self._git(repo, "init", "-b", "main")
+        self._git(repo, "config", "user.name", "Test")
+        self._git(repo, "config", "user.email", "test@example.com")
+        (repo / "src").mkdir(exist_ok=True)
+        (repo / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+        (repo / "src" / "b.py").write_text("b = 2\n", encoding="utf-8")
+        self._git(repo, "add", ".")
+        self._git(repo, "commit", "-m", "initial")
+
+    def test_drift_live_working_tree_threshold_suppression_and_mark(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "app"
+            self._init_repo(repo)
+
+            # Clean tree -> 0 drift
+            clean = run_pm("drift", str(repo), "--json")
+            self.assertEqual(clean.returncode, 0, msg=clean.stderr)
+            self.assertFalse(json.loads(clean.stdout)["needs_review"])
+
+            # 1 dirty source file (< default threshold 2) -> below threshold
+            (repo / "src" / "a.py").write_text("a = 10\n", encoding="utf-8")
+            one = json.loads(run_pm("drift", str(repo), "--json").stdout)
+            self.assertFalse(one["needs_review"])
+            self.assertEqual(one["dirty_source_files"], ["src/a.py"])
+
+            # 2 dirty source files -> drift detected
+            (repo / "src" / "b.py").write_text("b = 20\n", encoding="utf-8")
+            two = json.loads(run_pm("drift", str(repo), "--json").stdout)
+            self.assertTrue(two["needs_review"])
+            self.assertEqual(two["status"], "stale")
+
+            # Touching .agents/skills/ suppresses nag during the same turn
+            skill = repo / ".agents" / "skills" / "demo-flow"
+            skill.mkdir(parents=True)
+            (skill / "SKILL.md").write_text(
+                "---\nname: demo-flow\ndescription: Use when running demo flow.\n---\n# Demo\n",
+                encoding="utf-8",
+            )
+            suppressed = json.loads(run_pm("drift", str(repo), "--json").stdout)
+            self.assertFalse(suppressed["needs_review"])
+            self.assertTrue(suppressed["skills_touched"])
+
+            # Remove skill dirtiness and test --mark clearing + re-trigger on further edit
+            shutil.rmtree(repo / ".agents")
+            marked = run_pm("drift", str(repo), "--mark")
+            self.assertEqual(marked.returncode, 0, msg=marked.stderr)
+            self.assertIn("MARKED [drift]", marked.stdout)
+
+            after_mark = json.loads(run_pm("drift", str(repo), "--json").stdout)
+            self.assertFalse(after_mark["needs_review"])
+            self.assertIn("marked reviewed", after_mark["message"])
+
+            # Editing one of the already-dirty files changes content fingerprint -> triggers again
+            (repo / "src" / "b.py").write_text("b = 30\n", encoding="utf-8")
+            edited_again = json.loads(run_pm("drift", str(repo), "--json").stdout)
+            self.assertTrue(edited_again["needs_review"])
+
+    def test_drift_ci_chicken_and_egg_regression_and_untracked_graceful(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "ci-repo"
+            self._init_repo(repo)
+
+            # Untracked / gitignored skills -> graceful exit 0 even with --fail-on-drift
+            (repo / ".gitignore").write_text(".agents/\n", encoding="utf-8")
+            (repo / ".agents" / "skills" / "local-only").mkdir(parents=True)
+            (repo / ".agents" / "skills" / "local-only" / "SKILL.md").write_text(
+                "---\nname: local-only\ndescription: Use when testing local skills.\n---\n# Local\n",
+                encoding="utf-8",
+            )
+            untracked = run_pm("drift", str(repo), "--ci", "--fail-on-drift")
+            self.assertEqual(untracked.returncode, 0, msg=untracked.stderr)
+            self.assertIn("skills not tracked; CI drift n/a", untracked.stdout)
+
+            # Tracked skills committed at HEAD -> 0 drift (no chicken-and-egg loop!)
+            (repo / ".gitignore").unlink()
+            self._git(repo, "add", ".agents/skills/local-only/SKILL.md")
+            self._git(repo, "commit", "-m", "add project skill")
+            audited = run_pm("drift", str(repo), "--ci", "--fail-on-drift")
+            self.assertEqual(audited.returncode, 0, msg=audited.stdout + audited.stderr)
+            self.assertIn("0 source commits", audited.stdout)
+
+            # Add 2 source commits after skill commit -> CI drift fails with --fail-on-drift
+            (repo / "src" / "a.py").write_text("a = 2\n", encoding="utf-8")
+            self._git(repo, "add", "src/a.py")
+            self._git(repo, "commit", "-m", "change a")
+            (repo / "src" / "b.py").write_text("b = 3\n", encoding="utf-8")
+            self._git(repo, "add", "src/b.py")
+            self._git(repo, "commit", "-m", "change b")
+
+            stale_ci = run_pm("drift", str(repo), "--ci", "--fail-on-drift")
+            self.assertEqual(stale_ci.returncode, 1)
+            self.assertIn("2 source commit(s)", stale_ci.stdout)
+
+            # Commit a skill update -> returns cleanly to 0 drift
+            (repo / ".agents" / "skills" / "local-only" / "SKILL.md").write_text(
+                "---\nname: local-only\ndescription: Use when testing local skills.\n---\n# Updated\n",
+                encoding="utf-8",
+            )
+            self._git(repo, "add", ".agents/skills/local-only/SKILL.md")
+            self._git(repo, "commit", "-m", "update skill after refactor")
+            clean_again = run_pm("drift", str(repo), "--ci", "--fail-on-drift")
+            self.assertEqual(clean_again.returncode, 0, msg=clean_again.stdout + clean_again.stderr)
+            self.assertIn("0 source commits", clean_again.stdout)
+
+    def test_drift_state_isolated_across_git_worktrees(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            main_wt = root / "main-wt"
+            side_wt = root / "side-wt"
+            self._init_repo(main_wt)
+            self._git(main_wt, "worktree", "add", "-b", "feature", str(side_wt))
+            self.assertTrue((side_wt / ".git").is_file())
+
+            # Dirty both worktrees
+            for wt in (main_wt, side_wt):
+                (wt / "src" / "a.py").write_text("a = 99\n", encoding="utf-8")
+                (wt / "src" / "b.py").write_text("b = 99\n", encoding="utf-8")
+
+            # Marking main worktree clears ONLY main worktree, not side worktree
+            mark_main = run_pm("drift", str(main_wt), "--mark")
+            self.assertEqual(mark_main.returncode, 0, msg=mark_main.stderr)
+            self.assertFalse(json.loads(run_pm("drift", str(main_wt), "--json").stdout)["needs_review"])
+            self.assertTrue(json.loads(run_pm("drift", str(side_wt), "--json").stdout)["needs_review"])
+
+            # Marking side worktree works cleanly even though .git is a worktree file
+            mark_side = run_pm("drift", str(side_wt), "--mark")
+            self.assertEqual(mark_side.returncode, 0, msg=mark_side.stderr)
+            self.assertFalse(json.loads(run_pm("drift", str(side_wt), "--json").stdout)["needs_review"])
+
+    def test_hook_claude_antigravity_hermes_dialects_loop_guards_and_fail_open(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "hook-repo"
+            self._init_repo(repo)
+            (repo / "src" / "a.py").write_text("a = 42\n", encoding="utf-8")
+            (repo / "src" / "b.py").write_text("b = 43\n", encoding="utf-8")
+
+            # Claude Code: stop_hook_active=false -> blocks with reason including drift --mark
+            claude_in = json.dumps({"stop_hook_active": False, "cwd": str(repo)})
+            res_claude = run_pm("hook", stdin_text=claude_in)
+            self.assertEqual(res_claude.returncode, 0, msg=res_claude.stderr)
+            out_claude = json.loads(res_claude.stdout)
+            self.assertEqual(out_claude.get("decision"), "block")
+            self.assertIn("drift --mark", out_claude.get("reason", ""))
+
+            # Claude Code loop guard: stop_hook_active=true -> {}
+            claude_loop = json.dumps({"stop_hook_active": True, "cwd": str(repo)})
+            res_claude_loop = run_pm("hook", stdin_text=claude_loop)
+            self.assertEqual(res_claude_loop.returncode, 0)
+            self.assertEqual(json.loads(res_claude_loop.stdout), {})
+
+            # Antigravity: continuationActive=false & NO_TOOL_CALL -> {"decision": "continue", "reason": ...}
+            agy_in = json.dumps(
+                {"continuationActive": False, "terminationReason": "NO_TOOL_CALL", "cwd": str(repo)}
+            )
+            res_agy = run_pm("hook", stdin_text=agy_in)
+            self.assertEqual(res_agy.returncode, 0, msg=res_agy.stderr)
+            out_agy = json.loads(res_agy.stdout)
+            self.assertEqual(set(out_agy.keys()), {"decision", "reason"})
+            self.assertEqual(out_agy["decision"], "continue")
+            self.assertIn("drift --mark", out_agy["reason"])
+
+            # Antigravity loop guard & cancel guard -> {}
+            for payload in (
+                {"continuationActive": True, "terminationReason": "NO_TOOL_CALL", "cwd": str(repo)},
+                {"continuationActive": False, "terminationReason": "USER_CANCELED", "cwd": str(repo)},
+            ):
+                r = run_pm("hook", stdin_text=json.dumps(payload))
+                self.assertEqual(r.returncode, 0)
+                self.assertEqual(json.loads(r.stdout), {})
+
+            # Hermes pre_verify dialect -> {"action": "continue", "message": ...}
+            hermes_in = json.dumps(
+                {"hook_event_name": "pre_verify", "cwd": str(repo), "profile": "default", "extra": {}}
+            )
+            res_hermes = run_pm("hook", stdin_text=hermes_in)
+            self.assertEqual(res_hermes.returncode, 0, msg=res_hermes.stderr)
+            out_hermes = json.loads(res_hermes.stdout)
+            self.assertEqual(out_hermes.get("action"), "continue")
+            self.assertIn("drift --mark", out_hermes.get("message", ""))
+
+            # Fail-open on malformed JSON or nonexistent directory
+            bad_json = run_pm("hook", stdin_text="{not-valid-json")
+            self.assertEqual(bad_json.returncode, 0)
+            self.assertEqual(json.loads(bad_json.stdout), {})
+
+            missing_dir = run_pm("hook", str(repo / "does-not-exist"), "--harness", "claude", stdin_text="{}")
+            self.assertEqual(missing_dir.returncode, 0)
+            self.assertEqual(json.loads(missing_dir.stdout), {})
+
+    def test_wire_hooks_non_destructive_merge_idempotent_dry_run_and_refuses_corrupt_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            repo = root / "target-repo"
+            repo.mkdir(parents=True)
+            # Pre-populate existing foreign hook configs
+            agy_hooks = repo / ".agents" / "hooks.json"
+            agy_hooks.parent.mkdir(parents=True)
+            agy_original = {"lint-checker": {"PostToolUse": [{"matcher": "run_command", "hooks": []}]}}
+            agy_hooks.write_text(json.dumps(agy_original, indent=2) + "\n", encoding="utf-8")
+
+            claude_settings = repo / ".claude" / "settings.json"
+            claude_settings.parent.mkdir(parents=True)
+            claude_original = {
+                "permissions": {"allow": ["Bash(npm test)"]},
+                "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "echo user-stop"}]}]},
+            }
+            claude_settings.write_text(json.dumps(claude_original, indent=2) + "\n", encoding="utf-8")
+
+            # --dry-run previews without modifying files
+            dry = run_pm("wire", str(repo), "--hooks", "--dry-run", "--skip-claude", home=home)
+            self.assertEqual(dry.returncode, 0, msg=dry.stderr)
+            self.assertIn("[dry-run] [hooks:antigravity]", dry.stdout)
+            self.assertEqual(json.loads(agy_hooks.read_text(encoding="utf-8")), agy_original)
+
+            # Real merge preserves foreign keys in BOTH files
+            wired = run_pm("wire", str(repo), "--hooks", "antigravity,claude", "--skip-agents-md", home=home)
+            self.assertEqual(wired.returncode, 0, msg=wired.stderr)
+            self.assertIn("WIRED [hooks:antigravity]", wired.stdout)
+            self.assertIn("WIRED [hooks:claude]", wired.stdout)
+
+            agy_after = json.loads(agy_hooks.read_text(encoding="utf-8"))
+            self.assertIn("lint-checker", agy_after)
+            self.assertIn("project-memory-drift", agy_after)
+
+            claude_after = json.loads(claude_settings.read_text(encoding="utf-8"))
+            self.assertEqual(claude_after["permissions"], claude_original["permissions"])
+            self.assertEqual(len(claude_after["hooks"]["Stop"]), 2)
+
+            # Re-run is idempotent (no duplicate hooks)
+            again = run_pm("wire", str(repo), "--hooks", "antigravity,claude", "--skip-agents-md", home=home)
+            self.assertEqual(again.returncode, 0, msg=again.stderr)
+            self.assertIn("already wired", again.stdout)
+            self.assertEqual(len(json.loads(claude_settings.read_text(encoding="utf-8"))["hooks"]["Stop"]), 2)
+
+            # Corrupt JSON is strictly refused without overwriting bytes
+            broken_raw = "{corrupt json\n"
+            claude_settings.write_text(broken_raw, encoding="utf-8")
+            refused = run_pm("wire", str(repo), "--hooks", "claude", "--skip-agents-md", home=home)
+            self.assertEqual(refused.returncode, 1)
+            self.assertIn("unparseable JSON", refused.stderr)
+            self.assertEqual(claude_settings.read_text(encoding="utf-8"), broken_raw)
 
 
 if __name__ == "__main__":
