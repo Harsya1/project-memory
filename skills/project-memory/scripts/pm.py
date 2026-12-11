@@ -47,12 +47,21 @@ from _links import (  # noqa: E402
 )
 from validate import parse_frontmatter, validate_skill  # noqa: E402
 
+try:
+    from fast import check_index as fast_check_index  # noqa: E402
+    from fast import generate_index as fast_generate_index  # noqa: E402
+except ImportError:
+    fast_check_index = None
+    fast_generate_index = None
+
 OPENCODE_CMD_SRC = SKILL_DIR / "assets" / "opencode-command.md"
 
 AGENTS_MD_SNIPPET = (
     "## Project Memory\n\n"
-    "Before reporting a task complete after modifying 2+ source files or resolving a "
-    "non-trivial workflow, integration, or repeated debugging trap: run "
+    "- **Skill lookup (index-first):** If `.agents/INDEX.md` exists, read it first to pick "
+    "the relevant skill instead of scanning or loading every `SKILL.md` in full.\n"
+    "- **Definition of Done:** Before reporting a task complete after modifying 2+ source "
+    "files or resolving a non-trivial workflow, integration, or repeated debugging trap: run "
     "`/project-memory save` (or `/project-memory audit`) and show the `project-memory:` "
     "status banner and diff for review.\n"
 )
@@ -412,6 +421,34 @@ def cmd_status(repo: Path) -> int:
     if not ht.startswith("n/a") and find_git_root_dir(repo) is None:
         print("NOTE  [hermes] no .git found — Hermes only auto-discovers project skills inside a git repo.")
 
+    if not skills and not (repo / ".agents" / "INDEX.md").is_file():
+        print("Skills index: n/a (no skills)")
+    elif fast_check_index is None:
+        print("Skills index: unknown (fast.py unavailable — reinstall project-memory)")
+        print("WARN  [index] fast.py unavailable — reinstall project-memory", file=sys.stderr)
+    else:
+        try:
+            idx_info = fast_check_index(repo)
+        except Exception as exc:
+            print(f"Skills index: error ({exc!r})")
+            print(f"WARN  [index] check failed ({exc!r})", file=sys.stderr)
+        else:
+            st = idx_info["status"]
+            if st == "ok":
+                print(
+                    f"Skills index: ok (.agents/INDEX.md, {idx_info['skills_count']} skills, "
+                    f"{idx_info['index_bytes']} bytes)"
+                )
+            elif st == "missing":
+                print("Skills index: missing (run fast.py index or /project-memory wire)")
+                print("WARN  [index] .agents/INDEX.md missing (run fast.py index)", file=sys.stderr)
+            elif st == "empty":
+                print("Skills index: n/a (no skills)")
+            else:
+                print(f"Skills index: stale ({len(idx_info['problems'])} issue(s); run fast.py index)")
+                for prob in idx_info["problems"]:
+                    print(f"WARN  [index] {prob}", file=sys.stderr)
+
     for stray in flat_md:
         failed = True
         print(
@@ -456,6 +493,7 @@ def cmd_wire(
     trust_hermes: bool,
     copy_mode: bool = False,
     hooks: str | None = None,
+    skip_index: bool = False,
 ) -> int:
     skills, _ = discover_skills(repo)
     status = 0
@@ -539,6 +577,39 @@ def cmd_wire(
             else:
                 agents_md.write_text(AGENTS_MD_SNIPPET, encoding="utf-8")
                 print("CREATED [AGENTS.md] with '## Project Memory' trigger")
+
+    if not skip_index:
+        if not skills:
+            print("SKIP  [index] no skills found in .agents/skills/")
+        elif fast_generate_index is None:
+            print("WARN  [index] fast.py unavailable — reinstall project-memory", file=sys.stderr)
+        else:
+            try:
+                idx_res = fast_generate_index(repo, dry_run=dry_run)
+            except Exception as exc:
+                print(
+                    f"WARN  [index] failed to refresh .agents/INDEX.md ({exc!r})",
+                    file=sys.stderr,
+                )
+            else:
+                st = idx_res["status"]
+                if st == "unchanged":
+                    print(
+                        f"OK    [index] .agents/INDEX.md up to date ({idx_res['skills_count']} skills, "
+                        f"{idx_res['bytes']} bytes)"
+                    )
+                elif st == "dry-run":
+                    print(
+                        f"[dry-run] write .agents/INDEX.md ({idx_res['skills_count']} skills, "
+                        f"{idx_res['bytes']} bytes)"
+                    )
+                elif st == "written":
+                    print(
+                        f"INDEX [index] wrote .agents/INDEX.md ({idx_res['skills_count']} skills, "
+                        f"{idx_res['bytes']} bytes)"
+                    )
+                for w in idx_res.get("warnings", []):
+                    print(f"WARN  [index] {w}", file=sys.stderr)
 
     ht = hermes_trust_status(repo)
     if ht == "trusted":
@@ -865,6 +936,31 @@ def cmd_doctor(repo: Path | None) -> int:
             elif (repo / ".claude").is_dir():
                 report("WARN", f"Claude link '.claude/skills/{slug}' missing (run /project-memory wire)")
 
+        if skills or (repo / ".agents" / "INDEX.md").is_file():
+            if fast_check_index is None:
+                report("WARN", "Skills index check skipped: fast.py unavailable (reinstall project-memory)")
+            else:
+                try:
+                    idx_info = fast_check_index(repo)
+                except Exception as exc:
+                    report("WARN", f"Skills index check failed ({exc!r})")
+                else:
+                    st = idx_info["status"]
+                    if st == "ok":
+                        report(
+                            "PASS",
+                            f"Skills index (.agents/INDEX.md) consistent ({idx_info['skills_count']} skill(s), "
+                            f"{idx_info['index_bytes']} bytes)",
+                        )
+                    elif st == "missing":
+                        report(
+                            "WARN",
+                            "Skills index missing at .agents/INDEX.md (run fast.py index or /project-memory wire)",
+                        )
+                    elif st != "empty":
+                        detail = idx_info["problems"][0] if idx_info["problems"] else "out of date"
+                        report("WARN", f"Skills index (.agents/INDEX.md) stale: {detail} (run fast.py index)")
+
         if agents_md_has_trigger(repo):
             report("PASS", "AGENTS.md contains project-memory trigger")
         else:
@@ -958,10 +1054,25 @@ def cmd_update(check_only: bool, branch_override: str | None) -> int:
 
     ver_transition = f"v{old_ver} -> v{new_ver}" if new_ver != old_ver else f"v{new_ver}"
     print(f"Updated {SKILL_NAME}: {ver_transition} ({behind} commit(s) applied from '{upstream}').")
+    if fast_check_index is not None and (git_root / ".agents" / "INDEX.md").is_file():
+        try:
+            idx_info = fast_check_index(git_root)
+        except Exception:
+            idx_info = None
+        if idx_info and idx_info.get("status") not in ("ok", "empty"):
+            print(
+                "WARN: .agents/INDEX.md is stale after update (run fast.py index to refresh).",
+                file=sys.stderr,
+            )
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, OSError, ValueError):
+            pass
     parser = argparse.ArgumentParser(description="Helper CLI for /project-memory status, wire, doctor, and update.")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -974,6 +1085,7 @@ def main(argv: list[str] | None = None) -> int:
     p_wire.add_argument("--copy", action="store_true", help="Copy skills into .claude/skills/ instead of symlinks/junctions (for dual-boot shared NTFS).")
     p_wire.add_argument("--skip-claude", action="store_true", help="Skip creating .claude/skills links.")
     p_wire.add_argument("--skip-agents-md", action="store_true", help="Skip creating/updating AGENTS.md.")
+    p_wire.add_argument("--skip-index", action="store_true", help="Skip generating/refreshing .agents/INDEX.md.")
     p_wire.add_argument("--trust-hermes", action="store_true", help="Explicitly run 'hermes skills trust <repo>'.")
     p_wire.add_argument(
         "--hooks",
@@ -1073,6 +1185,7 @@ def main(argv: list[str] | None = None) -> int:
         trust_hermes=args.trust_hermes,
         copy_mode=args.copy,
         hooks=args.hooks,
+        skip_index=args.skip_index,
     )
 
 
