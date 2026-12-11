@@ -127,6 +127,10 @@ def _parse_porcelain_line(line: str) -> tuple[str, str] | None:
     return status, rel
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
 def _atomic_write_text(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.tmp-", dir=str(path.parent))
@@ -139,7 +143,18 @@ def _atomic_write_text(path: Path, content: str) -> None:
                 os.fsync(fh.fileno())
             except OSError:
                 pass
-        os.replace(str(tmp_path), str(path))
+        for attempt in range(10):
+            try:
+                os.replace(str(tmp_path), str(path))
+                break
+            except PermissionError:
+                if not _is_windows() or attempt == 9:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
+            except OSError as exc:
+                if not _is_windows() or getattr(exc, "winerror", None) not in (5, 32) or attempt == 9:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
     except BaseException:
         try:
             tmp_path.unlink(missing_ok=True)

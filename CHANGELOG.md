@@ -23,6 +23,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ### Fixed
 - Reconfigured `sys.stdout` and `sys.stderr` to UTF-8 (`errors="replace"`) in `fast.py` and `pm.py` entry points to prevent `UnicodeEncodeError` crashes on native Windows `cp1252` pipes when outputting CJK/emoji headings or non-ASCII paths.
+- Retried transient Windows NTFS sharing/access errors (`WinError 5` / `WinError 32`) in `_drift._atomic_write_text()` so concurrent `fast.py index` and hook state writes never fail on Windows.
 - Removed a stray `oke ` typo in `skills/project-memory/references/project-skill-template.md`.
 
 ## [1.1.2] - 2026-12-10
