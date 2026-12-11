@@ -49,6 +49,7 @@ OUTLINE_ALL_ITEM_CAP_BYTES = 700
 SECTION_CAP_BYTES = 8192
 INIT_SCAN_CAP_BYTES = 8192
 INIT_SCAN_FILE_CAP_BYTES = 1536
+INIT_SCAN_CODE_TREE_CAP = 15
 DESC_CAP_CHARS = HERMES_DESC_CHARS
 VERIFICATION_BLOCK_CAP_BYTES = 600
 
@@ -82,6 +83,78 @@ _INIT_IGNORED_DIRS = frozenset(
         ".vscode",
         ".tox",
         ".eggs",
+    }
+)
+_CODE_PRIORITY_DIRS = frozenset(
+    {
+        "src",
+        "app",
+        "web",
+        "worker",
+        "cmd",
+        "pkg",
+        "lib",
+        "internal",
+        "services",
+        "api",
+        "packages",
+    }
+)
+_CODE_EXCLUDED_DIRS = frozenset(
+    {
+        ".agents",
+        ".claude",
+        ".hermes",
+        ".github",
+        "docs",
+        ".requirement",
+        "adr",
+        "specs",
+        "prisma",
+    }
+)
+_CODE_TEST_DIRS = frozenset({"test", "tests", "__tests__"})
+_CODE_FILE_EXTENSIONS = frozenset(
+    {
+        ".py",
+        ".ts",
+        ".tsx",
+        ".js",
+        ".jsx",
+        ".mjs",
+        ".cjs",
+        ".go",
+        ".rs",
+        ".java",
+        ".kt",
+        ".kts",
+        ".scala",
+        ".rb",
+        ".php",
+        ".cs",
+        ".fs",
+        ".c",
+        ".cc",
+        ".cpp",
+        ".h",
+        ".hpp",
+        ".swift",
+        ".dart",
+        ".ex",
+        ".exs",
+        ".erl",
+        ".clj",
+        ".lua",
+        ".vue",
+        ".svelte",
+        ".astro",
+        ".sh",
+        ".bash",
+        ".zsh",
+        ".ps1",
+        ".sql",
+        ".proto",
+        ".graphql",
     }
 )
 _ENV_EXAMPLE_ALLOWLIST = frozenset({".env.example", ".env.sample", ".env.template"})
@@ -1332,6 +1405,62 @@ def _walk_sorted(
     yield from _rec(start, 1)
 
 
+def _is_code_entry_point(rel_posix: str) -> bool:
+    """Return True if path matches common application entry-point conventions."""
+    parts = rel_posix.split("/")
+    name = parts[-1].lower()
+    stem = Path(name).stem
+    if len(parts) >= 3 and parts[0].lower() == "cmd" and name == "main.go":
+        return True
+    if name == "manage.py":
+        return True
+    return stem in {"main", "index", "app", "server"}
+
+
+def _collect_code_tree(
+    repo: Path,
+    root_dirs: list[Path],
+    warnings: list[str],
+    *,
+    cap: int = INIT_SCAN_CODE_TREE_CAP,
+) -> tuple[list[str], int]:
+    """Sample up to `cap` code paths under priority + fallback dirs, entry points first.
+
+    Traverses strictly through `_walk_sorted` to inherit sorted determinism,
+    newline-filename guards, secret denylist, ignored dirs, and symlink loop guards.
+    """
+    priority_entries: list[str] = []
+    priority_other: list[str] = []
+    fallback_entries: list[str] = []
+    fallback_other: list[str] = []
+    test_files: list[str] = []
+
+    for d in root_dirs:
+        low_name = d.name.lower()
+        if low_name in _CODE_EXCLUDED_DIRS or d.name.startswith("."):
+            continue
+        is_priority = low_name in _CODE_PRIORITY_DIRS
+        is_test = low_name in _CODE_TEST_DIRS
+        for p, rel in _walk_sorted(repo, d, max_depth=4, warnings=warnings):
+            if p.suffix.lower() not in _CODE_FILE_EXTENSIONS:
+                continue
+            if is_test:
+                test_files.append(rel)
+            elif _is_code_entry_point(rel):
+                (priority_entries if is_priority else fallback_entries).append(rel)
+            else:
+                (priority_other if is_priority else fallback_other).append(rel)
+
+    ordered = (
+        sorted(priority_entries)
+        + sorted(fallback_entries)
+        + sorted(priority_other)
+        + sorted(fallback_other)
+        + sorted(test_files)
+    )
+    return ordered[:cap], len(ordered)
+
+
 def scan_repo_for_init(
     repo: Path,
     *,
@@ -1401,6 +1530,19 @@ def scan_repo_for_init(
         root_lines.extend(map_entries[:40])
     else:
         root_lines.extend(map_entries)
+
+    code_tree, code_total = _collect_code_tree(repo, root_dirs, warnings)
+    if code_tree:
+        if code_total > len(code_tree):
+            root_lines.append(
+                f"- Code tree ({len(code_tree)}/{code_total} files; entry points first):"
+            )
+            omitted.append(f"code tree: +{code_total - len(code_tree)} more")
+        else:
+            root_lines.append(f"- Code tree ({code_total} files; entry points first):")
+        for rel in code_tree:
+            root_lines.append(f"  - `{rel}`")
+
     if not root_lines:
         root_lines.append("- (empty directory)")
 
@@ -1426,21 +1568,21 @@ def scan_repo_for_init(
 
     # 3. MANIFESTS
     manifest_lines: list[str] = []
+    warned_manifests: list[str] = []
     for f in root_files:
         low = f.name.lower()
         rel = f.name
         block: list[str] | None = None
+        warns_before = len(warnings)
         if low == "package.json":
             text, _ = _safe_read_text(f, repo, warnings)
             if text is not None:
                 files_scanned += 1
-                targeted_candidates.append(rel)
                 block = _extract_package_json(rel, text, warnings)
         elif low == "pyproject.toml":
             text, _ = _safe_read_text(f, repo, warnings)
             if text is not None:
                 files_scanned += 1
-                targeted_candidates.append(rel)
                 block = _extract_pyproject(rel, text, warnings)
         elif low.startswith("requirements") and low.endswith(".txt"):
             text, _ = _safe_read_text(f, repo, warnings)
@@ -1451,13 +1593,11 @@ def scan_repo_for_init(
             text, _ = _safe_read_text(f, repo, warnings)
             if text is not None:
                 files_scanned += 1
-                targeted_candidates.append(rel)
                 block = _extract_go_mod(rel, text)
         elif low == "cargo.toml":
             text, _ = _safe_read_text(f, repo, warnings)
             if text is not None:
                 files_scanned += 1
-                targeted_candidates.append(rel)
                 block = _extract_cargo_toml(rel, text, warnings)
         elif low == "makefile":
             text, _ = _safe_read_text(f, repo, warnings)
@@ -1481,6 +1621,8 @@ def scan_repo_for_init(
                 block = _extract_env_example_keys(rel, text)
         if block:
             manifest_lines.append(truncate_lines_utf8("\n".join(block), file_cap))
+            if len(warnings) > warns_before:
+                warned_manifests.append(rel)
 
     # Depth-2 monorepo package.json (`*/package.json`)
     sub_pkgs: list[tuple[Path, str]] = []
@@ -1492,11 +1634,14 @@ def scan_repo_for_init(
     if len(sub_pkgs) > 6:
         omitted.append(f"depth-2 package.json: +{len(sub_pkgs) - 6} more")
     for cand, rel in sub_pkgs[:6]:
+        warns_before = len(warnings)
         text, _ = _safe_read_text(cand, repo, warnings)
         if text is not None:
             files_scanned += 1
             block = _extract_package_json(rel, text, warnings)
             manifest_lines.append(truncate_lines_utf8("\n".join(block), file_cap))
+            if len(warnings) > warns_before:
+                warned_manifests.append(rel)
 
     # .github/workflows/*.yml|*.yaml
     wf_dir = repo / ".github" / "workflows"
@@ -1514,11 +1659,14 @@ def scan_repo_for_init(
             rel = wf.relative_to(repo).as_posix()
             if is_secret_path(rel):
                 continue
+            warns_before = len(warnings)
             text, _ = _safe_read_text(wf, repo, warnings)
             if text is not None:
                 files_scanned += 1
                 block = _extract_github_workflow(rel, text, warnings)
                 manifest_lines.append(truncate_lines_utf8("\n".join(block), file_cap))
+                if len(warnings) > warns_before:
+                    warned_manifests.append(rel)
 
     if not manifest_lines:
         manifest_lines.append("- (none found)")
@@ -1576,7 +1724,6 @@ def scan_repo_for_init(
             text, _ = _safe_read_text(p, repo, warnings)
             if text is not None:
                 files_scanned += 1
-                targeted_candidates.append(rel)
                 models = sorted(set(m.group(1) for m in _PRISMA_MODEL_RE.finditer(text)))
                 extra = f" (+{len(models) - 20})" if len(models) > 20 else ""
                 docs_lines.append(
@@ -1625,12 +1772,21 @@ def scan_repo_for_init(
             omitted_lines.append(f"- {item}")
     else:
         omitted_lines.append("- none")
-    if targeted_candidates:
-        dedup_targets: list[str] = []
-        for t in targeted_candidates:
-            if t not in dedup_targets:
-                dedup_targets.append(t)
-        omitted_lines.append(f"- Next: targeted-read 2-5 files from: {', '.join(dedup_targets[:8])}")
+    priority_docs = [
+        t
+        for t in targeted_candidates
+        if Path(t).name.lower().startswith(("readme", "agents", "claude", "architecture", "prd", "spec"))
+    ]
+    other_docs = [t for t in targeted_candidates if t not in priority_docs]
+    all_targets = warned_manifests[:2] + priority_docs[:4] + code_tree[:2] + other_docs
+    if all_targets:
+        dedup_targets = list(dict.fromkeys(all_targets))
+        omitted_lines.append(
+            f"- Next: targeted-read 2-5 narrative docs/entry points (do NOT re-read extracted manifests unless warned): "
+            f"{', '.join(dedup_targets[:8])}"
+        )
+
+    warnings = list(dict.fromkeys(warnings))
 
     sections_order = [
         ("ROOT MAP", root_lines),
@@ -1657,6 +1813,7 @@ def scan_repo_for_init(
         "bytes": size,
         "est_tokens": estimate_tokens(size),
         "sections": [title for title, _ in sections_order],
+        "code_tree": code_tree,
         "warnings": warnings,
         "text": capped,
     }

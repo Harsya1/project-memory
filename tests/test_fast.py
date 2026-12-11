@@ -676,6 +676,9 @@ class TestInitScan(FastTestBase):
             self.assertNotIn("should-not-scan", r.stdout)
             self.assertNotIn("OUTSIDE_SECRET_MARKER", r.stdout)
             self.assertNotIn("binary.md", r.stdout)
+            # Warned manifest surfaces in Next: escape hatch
+            next_line = [ln for ln in r.stdout.splitlines() if ln.startswith("- Next:")][0]
+            self.assertIn("docker-compose.yml", next_line)
 
     def test_hard_max_bytes_utf8_cap_and_missing_repo_error(self) -> None:
         self._build_rich_repo()
@@ -690,6 +693,124 @@ class TestInitScan(FastTestBase):
         r_bad = run_fast("init-scan", str(self.repo / "no-such-dir"), cwd=self.repo)
         self.assertEqual(r_bad.returncode, 1)
         self.assertIn("ERROR", r_bad.stderr)
+
+    def test_code_tree_inside_root_map_prioritizes_entry_points_and_caps_at_15(self) -> None:
+        # 18 alphabetical filler files across priority + fallback dirs
+        for i in range(12):
+            p = self.repo / "src" / f"aaa_helper_{i:02d}.py"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("x = 1\n", encoding="utf-8")
+        for rel in (
+            "lib/util.ts",
+            "internal/store.go",
+            "services/billing/handler.go",
+            "api/routes.py",
+            "packages/ui/button.tsx",
+            "custom_backend/tasks.py",  # fallback non-priority dir
+        ):
+            p = self.repo / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("// code\n", encoding="utf-8")
+
+        # 6 canonical entry points that sort alphabetically AFTER `aaa_helper_*`
+        entry_points = [
+            "cmd/api/main.go",
+            "custom_backend/manage.py",
+            "packages/ui/index.tsx",
+            "services/gateway/server.ts",
+            "src/app.py",
+            "worker/main.py",
+        ]
+        for rel in entry_points:
+            p = self.repo / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("# entry\n", encoding="utf-8")
+
+        # Non-code / excluded files must not consume code-tree slots
+        (self.repo / "docs").mkdir(exist_ok=True)
+        (self.repo / "docs" / "guide.md").write_text("# Guide\n", encoding="utf-8")
+        (self.repo / "src" / "README.md").write_text("# Src\n", encoding="utf-8")
+        (self.repo / "web").mkdir(exist_ok=True)
+        (self.repo / "web" / "package.json").write_text('{"name":"@demo/web"}', encoding="utf-8")
+
+        r = run_fast("init-scan", str(self.repo), "--json", cwd=self.repo)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        data = json.loads(r.stdout)
+        text = data["text"]
+        code_tree = data["code_tree"]
+
+        # Canonical 6-section order untouched; code tree folded inside ROOT MAP (before OVERVIEW)
+        self.assertEqual(
+            data["sections"],
+            ["ROOT MAP", "OVERVIEW", "MANIFESTS", "DOCS & SPECS", "EXISTING SKILLS", "OMITTED"],
+        )
+        root_block = text[text.index("## ROOT MAP") : text.index("## OVERVIEW")]
+        self.assertIn("- Code tree (15/24 files; entry points first):", root_block)
+        self.assertIn("code tree: +9 more", text)
+
+        # Cap strictly <= 15 and all 6 entry points come strictly before any filler file
+        self.assertEqual(len(code_tree), fast.INIT_SCAN_CODE_TREE_CAP)
+        self.assertEqual(set(code_tree[:6]), set(entry_points))
+        self.assertNotIn("web/package.json", code_tree)
+        self.assertNotIn("src/README.md", code_tree)
+        # Fallback dir entry point (`custom_backend/manage.py`) discovered
+        self.assertIn("custom_backend/manage.py", code_tree[:6])
+
+    def test_code_tree_inherits_walk_sorted_guards_and_22_file_fixture_under_cap(self) -> None:
+        # Realistic 22-file cinema-xxl layout (manifests + docs + prisma + web/worker code)
+        self._build_rich_repo()
+        for rel, content in (
+            ("ARCHITECTURE.md", "# Architecture\n## System Boundaries\n- web & worker\n"),
+            ("PRD.md", "# PRD\n## Core Goal\nSeat locking.\n"),
+            ("docs/booking-flow.md", "# Booking Flow\n## Steps\n1. Hold\n"),
+            ("docs/seat-locking.md", "# Seat Locking\n## Redis\nSETNX\n"),
+            ("docs/payment-webhooks.md", "# Webhooks\n## Idempotency\nStripe\n"),
+            ("docs/testing-guide.md", "# Testing\nRun tests.\n"),
+            ("adr/001-lock-ttl.md", "# ADR 001\n300s TTL.\n"),
+            ("web/app/bookings/checkout/page.tsx", "export default function Checkout() { return null; }\n"),
+            ("web/components/seats/SeatPickerPanel.tsx", "export function SeatPickerPanel() { return null; }\n"),
+            ("worker/main.py", "def run(): pass\n"),
+            # Secrets inside code dirs must be blocked by _walk_sorted -> is_secret_path
+            ("src/secret_tokens.py", "TOKEN = 'LEAK_CODE_SECRET'\n"),
+            ("services/.env", "API_KEY=LEAK_SERVICES_ENV\n"),
+            ("api/db_credentials.ts", "export const pw = 'LEAK_CRED';\n"),
+        ):
+            p = self.repo / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content, encoding="utf-8")
+
+        # Internal symlink loop inside code dir + newline filename (POSIX)
+        try:
+            os.symlink(str(self.repo / "worker"), str(self.repo / "worker" / "loop"))
+        except (OSError, NotImplementedError):
+            pass
+        if os.name != "nt":
+            (self.repo / "worker" / "bad\ninjected.py").write_text("x = 1\n", encoding="utf-8")
+
+        r = run_fast("init-scan", str(self.repo), "--json", cwd=self.repo)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        data = json.loads(r.stdout)
+        text = data["text"]
+
+        self.assertLessEqual(data["bytes"], fast.INIT_SCAN_CAP_BYTES)
+        self.assertEqual(
+            data["code_tree"],
+            [
+                "worker/main.py",
+                "web/app/bookings/checkout/page.tsx",
+                "web/components/seats/SeatPickerPanel.tsx",
+            ],
+        )
+        # No secret, symlink loop, or newline-injected code file leaks
+        for forbidden in ("secret_tokens.py", "services/.env", "db_credentials.ts", "worker/loop", "injected.py"):
+            self.assertNotIn(forbidden, text)
+        if os.name != "nt":
+            self.assertIn("containing newline", r.stderr)
+        # Clean manifests must NOT be suggested for re-read in Next:
+        next_line = [ln for ln in text.splitlines() if ln.startswith("- Next:")][0]
+        self.assertNotIn("package.json", next_line)
+        self.assertNotIn("pyproject.toml", next_line)
+        self.assertIn("worker/main.py", next_line)
 
 
 class TestDeterminism(FastTestBase):
@@ -748,6 +869,10 @@ class TestDeterminism(FastTestBase):
                     (target / ".github" / "workflows").mkdir(parents=True, exist_ok=True),
                     (target / ".github" / "workflows" / "ci.yml").write_text("name: CI\non: [push, pull_request]\njobs:\n  b:\n  a:\n", encoding="utf-8"),
                 ),
+                lambda: ((target / "src").mkdir(exist_ok=True), (target / "src" / "main.py").write_text("pass\n", encoding="utf-8")),
+                lambda: ((target / "src").mkdir(exist_ok=True), (target / "src" / "zeta.py").write_text("pass\n", encoding="utf-8")),
+                lambda: ((target / "src").mkdir(exist_ok=True), (target / "src" / "alpha.py").write_text("pass\n", encoding="utf-8")),
+                lambda: ((target / "web" / "app").mkdir(parents=True, exist_ok=True), (target / "web" / "app" / "index.tsx").write_text("export {};\n", encoding="utf-8")),
             ]
             rng.shuffle(ops)
             for op in ops:
@@ -780,6 +905,11 @@ class TestDeterminism(FastTestBase):
             encoding="utf-8",
         )
         (self.repo / ".env.example").write_text("Z_KEY=1\nA_KEY=2\nM_KEY=3\n", encoding="utf-8")
+        (self.repo / "src").mkdir(exist_ok=True)
+        (self.repo / "src" / "server.ts").write_text("export {};\n", encoding="utf-8")
+        (self.repo / "src" / "routes.ts").write_text("export {};\n", encoding="utf-8")
+        (self.repo / "backend").mkdir(exist_ok=True)
+        (self.repo / "backend" / "manage.py").write_text("pass\n", encoding="utf-8")
 
         outputs_by_cmd: dict[str, set[str]] = {"index": set(), "outline": set(), "section": set(), "init-scan": set()}
         for seed in ("0", "1", "2", "3"):
