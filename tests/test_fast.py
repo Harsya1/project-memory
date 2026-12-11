@@ -494,6 +494,204 @@ class TestSection(FastTestBase):
         self.assertIn("... (truncated)", r.stdout)
 
 
+class TestInitScan(FastTestBase):
+    def _build_rich_repo(self) -> None:
+        # BOM-encoded README
+        (self.repo / "README.md").write_bytes(
+            b"\xef\xbb\xbf# Cinema XXL\n\n## Architecture\nBooking service.\n\n## Getting Started\nRun npm dev.\n"
+        )
+        (self.repo / "package.json").write_text(
+            json.dumps(
+                {
+                    "name": "cinema-xxl",
+                    "version": "1.0.0",
+                    "packageManager": "pnpm@9.0.0",
+                    "workspaces": ["apps/*", "packages/*"],
+                    "scripts": {"dev": "next dev", "test": "vitest run"},
+                    "dependencies": {"next": "15.0.0", "react": "19.0.0"},
+                    "devDependencies": {"typescript": "5.7.0"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        # Depth-2 monorepo package.json
+        (self.repo / "web").mkdir()
+        (self.repo / "web" / "package.json").write_text(
+            json.dumps({"name": "@cinema/web", "scripts": {"build": "next build"}}),
+            encoding="utf-8",
+        )
+        (self.repo / "pyproject.toml").write_text(
+            '[project]\nname = "cinema-worker"\nrequires-python = ">=3.10"\n'
+            'dependencies = [\n  "fastapi>=0.115",\n  "pydantic>=2.0",\n]\n'
+            '[project.scripts]\ncinema-cli = "cinema.cli:main"\n',
+            encoding="utf-8",
+        )
+        (self.repo / "requirements.txt").write_text(
+            "# core deps\nuvicorn==0.30.0\n-r base.txt\nhttpx[http2]>=0.27\n",
+            encoding="utf-8",
+        )
+        (self.repo / "go.mod").write_text(
+            "module github.com/example/cinema\n\ngo 1.23\n\nrequire (\n"
+            "\tgithub.com/go-chi/chi/v5 v5.1.0\n"
+            "\tgolang.org/x/sys v0.20.0 // indirect\n)\n",
+            encoding="utf-8",
+        )
+        (self.repo / "Cargo.toml").write_text(
+            '[package]\nname = "seat-engine"\nedition = "2021"\n\n'
+            '[dependencies]\nserde = "1.0"\ntokio = "1.0"\n',
+            encoding="utf-8",
+        )
+        (self.repo / "Makefile").write_text(".PHONY: test\ntest:\n\tpytest -q\nbuild:\n\tgo build\n", encoding="utf-8")
+        (self.repo / "Dockerfile").write_text("FROM node:22-alpine AS builder\nFROM nginx:1.27\n", encoding="utf-8")
+        (self.repo / "docker-compose.yml").write_text(
+            "services:\n  api:\n    image: node:22\n  postgres:\n    image: postgres:16\n",
+            encoding="utf-8",
+        )
+        wf_dir = self.repo / ".github" / "workflows"
+        wf_dir.mkdir(parents=True)
+        (wf_dir / "ci.yml").write_text(
+            "name: CI\non:\n  push:\n  pull_request:\njobs:\n  lint:\n    runs-on: ubuntu-latest\n  test:\n    runs-on: ubuntu-latest\n",
+            encoding="utf-8",
+        )
+        (self.repo / ".env.example").write_text(
+            "# example config\nDATABASE_URL=postgres://SUPER_SECRET_PLACEHOLDER_VALUE\n"
+            "export API_TOKEN=DO_NOT_LEAK_ME_12345\n",
+            encoding="utf-8",
+        )
+        docs_dir = self.repo / "docs"
+        docs_dir.mkdir()
+        (docs_dir / "architecture.md").write_text("# System Design\n## Booking Flow\nDetails.\n", encoding="utf-8")
+        prisma_dir = self.repo / "prisma"
+        prisma_dir.mkdir()
+        (prisma_dir / "schema.prisma").write_text(
+            "model Booking {\n  id String @id\n}\nmodel Seat {\n  id String @id\n}\n",
+            encoding="utf-8",
+        )
+        make_skill(self.repo, "cinema-xxl", "Use when working on cinema-xxl.")
+
+    def test_multistack_digest_fixed_order_and_json_telemetry(self) -> None:
+        self._build_rich_repo()
+        r = run_fast("init-scan", str(self.repo), "--json", cwd=self.repo)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        data = json.loads(r.stdout)
+        text = data["text"]
+        self.assertLessEqual(len(text.encode("utf-8")), fast.INIT_SCAN_CAP_BYTES)
+        self.assertEqual(data["bytes"], len(text.encode("utf-8")))
+        self.assertEqual(data["est_tokens"], (data["bytes"] + 3) // 4)
+        self.assertEqual(
+            data["sections"],
+            ["ROOT MAP", "OVERVIEW", "MANIFESTS", "DOCS & SPECS", "EXISTING SKILLS", "OMITTED"],
+        )
+        # Verify fixed section order in rendered text
+        positions = [text.index(f"## {sec}") for sec in data["sections"]]
+        self.assertEqual(positions, sorted(positions))
+
+        # Verify manifest & schema extractions
+        self.assertIn("cinema-xxl", text)
+        self.assertIn("web/package.json", text)
+        self.assertIn("cinema-worker", text)
+        self.assertIn("httpx", text)
+        self.assertIn("github.com/go-chi/chi/v5", text)
+        self.assertNotIn("golang.org/x/sys", text)  # indirect skipped
+        self.assertIn("seat-engine", text)
+        self.assertIn("Makefile", text)
+        self.assertIn("node:22-alpine", text)
+        self.assertIn("services: api, postgres", text)
+        self.assertIn("jobs=[lint, test]", text)
+        self.assertIn("API_TOKEN, DATABASE_URL", text)
+        self.assertNotIn("SUPER_SECRET_PLACEHOLDER_VALUE", text)
+        self.assertNotIn("DO_NOT_LEAK_ME_12345", text)
+        self.assertIn("models (2): Booking, Seat", text)
+
+    def test_python310_toml_fallback_parses_pyproject_and_cargo(self) -> None:
+        self._build_rich_repo()
+        with mock.patch.object(fast, "tomllib", None):
+            data = fast.scan_repo_for_init(self.repo)
+        text = data["text"]
+        self.assertIn("name=cinema-worker", text)
+        self.assertIn("python=>=3.10", text)
+        self.assertIn("fastapi, pydantic", text)
+        self.assertIn("cinema-cli", text)
+        self.assertIn("name=seat-engine", text)
+        self.assertIn("serde, tokio", text)
+
+    def test_global_secret_denylist_blocks_all_sensitive_files_and_dirs(self) -> None:
+        self._build_rich_repo()
+        secret_files = {
+            ".env": "SECRET_ROOT_ENV=LEAK_001\n",
+            ".env.local": "SECRET_LOCAL_ENV=LEAK_002\n",
+            "sub/.env.production": "SECRET_SUB_ENV=LEAK_003\n",
+            ".npmrc": "//registry.npmjs.org/:_authToken=LEAK_004\n",
+            ".netrc": "password LEAK_005\n",
+            ".pypirc": "password = LEAK_006\n",
+            ".htpasswd": "admin:LEAK_007\n",
+            "tls/cert.pem": "-----BEGIN CERTIFICATE-----\nLEAK_008\n",
+            "tls/server.key": "-----BEGIN PRIVATE KEY-----\nLEAK_009\n",
+            "keys/id_rsa": "PRIVATE_KEY_LEAK_010\n",
+            "keys/id_ed25519": "PRIVATE_KEY_LEAK_011\n",
+            "secrets/token.json": '{"token": "LEAK_012"}\n',
+            "docs/db_credentials.md": "# Creds\nLEAK_013\n",
+        }
+        for rel, content in secret_files.items():
+            p = self.repo / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content, encoding="utf-8")
+
+        r = run_fast("init-scan", str(self.repo), cwd=self.repo)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for i in range(1, 14):
+            self.assertNotIn(f"LEAK_{i:03d}", r.stdout)
+        for forbidden_name in (".env.local", ".npmrc", ".pypirc", "server.key", "id_rsa", "db_credentials.md"):
+            self.assertNotIn(forbidden_name, r.stdout)
+
+    def test_skips_noise_dirs_binaries_escaping_symlinks_and_warns_malformed_yaml(self) -> None:
+        (self.repo / "README.md").write_text("# Demo\n", encoding="utf-8")
+        # Noise dir
+        nm = self.repo / "node_modules" / "pkg"
+        nm.mkdir(parents=True)
+        (nm / "package.json").write_text('{"name": "should-not-scan"}', encoding="utf-8")
+        # Binary file disguised as README-like or doc
+        docs = self.repo / "docs"
+        docs.mkdir()
+        (docs / "binary.md").write_bytes(b"\x00\x01\x02binary-content")
+        # Malformed compose & workflow -> fail-open WARN, exit 0
+        (self.repo / "docker-compose.yml").write_text("not_services: [1, 2]\n", encoding="utf-8")
+        wf_dir = self.repo / ".github" / "workflows"
+        wf_dir.mkdir(parents=True)
+        (wf_dir / "weird.yml").write_text(":::unparseable:::\n", encoding="utf-8")
+
+        # Escaping symlink & broken symlink (POSIX / Windows-safe skip if symlink unsupported)
+        with tempfile.TemporaryDirectory() as outside_tmp:
+            outside_file = Path(outside_tmp) / "outside.md"
+            outside_file.write_text("# OUTSIDE_SECRET_MARKER\n", encoding="utf-8")
+            try:
+                os.symlink(str(outside_file), str(docs / "escape.md"))
+                os.symlink(str(self.repo / "does-not-exist.md"), str(docs / "broken.md"))
+            except (OSError, NotImplementedError):
+                pass
+
+            r = run_fast("init-scan", str(self.repo), cwd=self.repo)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("WARN", r.stderr)
+            self.assertNotIn("should-not-scan", r.stdout)
+            self.assertNotIn("OUTSIDE_SECRET_MARKER", r.stdout)
+            self.assertNotIn("binary.md", r.stdout)
+
+    def test_hard_max_bytes_utf8_cap_and_missing_repo_error(self) -> None:
+        self._build_rich_repo()
+        (self.repo / "docs" / "id.md").write_text(
+            "# Panduan Arsitektur — 🚀\n" + "\n".join(f"## Bagian {i} 日本語" for i in range(40)),
+            encoding="utf-8",
+        )
+        r = run_fast("init-scan", str(self.repo), "--max-bytes", "900", cwd=self.repo)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertLessEqual(len(r.stdout.rstrip("\n").encode("utf-8")), 900)
+
+        r_bad = run_fast("init-scan", str(self.repo / "no-such-dir"), cwd=self.repo)
+        self.assertEqual(r_bad.returncode, 1)
+        self.assertIn("ERROR", r_bad.stderr)
+
+
 class TestDeterminism(FastTestBase):
     def test_double_run_byte_identical_across_all_subcommands(self) -> None:
         make_skill(self.repo, "zeta", "Use when zeta runs.", refs={"z.md": "# Z\n"})
@@ -520,6 +718,13 @@ class TestDeterminism(FastTestBase):
         s2 = run_fast("section", "alpha", "Procedure,Pitfalls", cwd=self.repo).stdout
         self.assertEqual(s1, s2)
 
+        i1 = run_fast("init-scan", str(self.repo), cwd=self.repo).stdout
+        i2 = run_fast("init-scan", str(self.repo), cwd=self.repo).stdout
+        self.assertEqual(i1, i2)
+
+        ij1 = run_fast("init-scan", str(self.repo), "--json", cwd=self.repo).stdout
+        ij2 = run_fast("init-scan", str(self.repo), "--json", cwd=self.repo).stdout
+        self.assertEqual(ij1, ij2)
 
     def test_shuffle_creation_order_determinism(self) -> None:
         def build_in_order(target: Path, seed: int) -> None:
@@ -560,6 +765,11 @@ class TestDeterminism(FastTestBase):
             self.assertEqual(run_fast("index", cwd=r2).returncode, 0)
             self.assertEqual((r1 / ".agents" / "INDEX.md").read_bytes(), (r2 / ".agents" / "INDEX.md").read_bytes())
             self.assertEqual(run_fast("outline", "--all", cwd=r1).stdout, run_fast("outline", "--all", cwd=r2).stdout)
+            self.assertEqual(run_fast("init-scan", str(r1), cwd=r1).stdout, run_fast("init-scan", str(r2), cwd=r2).stdout)
+            self.assertEqual(
+                run_fast("init-scan", str(r1), "--json", cwd=r1).stdout,
+                run_fast("init-scan", str(r2), "--json", cwd=r2).stdout,
+            )
 
     def test_pythonhashseed_variance_byte_identical(self) -> None:
         make_skill(self.repo, "beta", "Use when beta runs.", refs={"x.md": "# X\n", "a.md": "# A\n"})
@@ -571,7 +781,7 @@ class TestDeterminism(FastTestBase):
         )
         (self.repo / ".env.example").write_text("Z_KEY=1\nA_KEY=2\nM_KEY=3\n", encoding="utf-8")
 
-        outputs_by_cmd: dict[str, set[str]] = {"index": set(), "outline": set(), "section": set()}
+        outputs_by_cmd: dict[str, set[str]] = {"index": set(), "outline": set(), "section": set(), "init-scan": set()}
         for seed in ("0", "1", "2", "3"):
             env = {"PYTHONHASHSEED": seed}
             r_idx = run_fast("index", "--json", cwd=self.repo, extra_env=env)
@@ -586,6 +796,9 @@ class TestDeterminism(FastTestBase):
             self.assertEqual(r_sec.returncode, 0, r_sec.stderr)
             outputs_by_cmd["section"].add(r_sec.stdout)
 
+            r_init = run_fast("init-scan", str(self.repo), cwd=self.repo, extra_env=env)
+            self.assertEqual(r_init.returncode, 0, r_init.stderr)
+            outputs_by_cmd["init-scan"].add(r_init.stdout)
 
         for cmd, seen in outputs_by_cmd.items():
             self.assertEqual(len(seen), 1, f"PYTHONHASHSEED variance detected in {cmd}")
@@ -638,6 +851,10 @@ class TestHardeningAndContracts(FastTestBase):
         data = json.loads(r_idx.stdout)
         self.assertEqual(data["skills"][0]["refs"], 1)
 
+        r_init = run_fast("init-scan", str(self.repo), cwd=self.repo)
+        self.assertEqual(r_init.returncode, 0, r_init.stderr)
+        self.assertEqual(r_init.stdout.count("- `docs/arch.md`"), 1)
+        self.assertNotIn("docs/loop", r_init.stdout)
 
     @unittest.skipIf(os.name == "nt", "Windows disallows newline characters in filenames")
     def test_newline_in_filenames_skipped_with_warning_no_injection(self) -> None:
@@ -659,6 +876,10 @@ class TestHardeningAndContracts(FastTestBase):
         self.assertIn("| alpha | Use when alpha runs. |", idx_content)
         self.assertIn("| 1 |", idx_content)  # only ok.md counted, bad\nref.md skipped
 
+        r_init = run_fast("init-scan", str(self.repo), cwd=self.repo)
+        self.assertEqual(r_init.returncode, 0, r_init.stderr)
+        self.assertIn("containing newline", r_init.stderr)
+        self.assertNotIn("## INJECTED", r_init.stdout)
 
     def test_exact_byte_cap_boundaries_and_straddling_multibyte_codepoints(self) -> None:
         # Exact boundary: untouched
@@ -718,6 +939,12 @@ class TestHardeningAndContracts(FastTestBase):
         self.assertEqual(r_sec_bad.stdout, "")
         self.assertIn("ERROR section not found", r_sec_bad.stderr)
 
+        # 5. init-scan: payload-only stdout, parseable JSON
+        r_init = run_fast("init-scan", str(self.repo), cwd=self.repo)
+        self.assertEqual(r_init.returncode, 0)
+        self.assertTrue(r_init.stdout.startswith("# Init Scan:"))
+        self.assertEqual(r_init.stderr, "")
+        self.assertGreater(json.loads(run_fast("init-scan", str(self.repo), "--json", cwd=self.repo).stdout)["bytes"], 0)
 
     def test_parallel_index_concurrency_never_tears_file(self) -> None:
         for i in range(10):
@@ -766,6 +993,7 @@ class TestHardeningAndContracts(FastTestBase):
             ("check",),
             ("outline", "unicode-skill"),
             ("section", "unicode-skill", "Verification"),
+            ("init-scan", str(self.repo)),
         ):
             r = subprocess.run(
                 [sys.executable, str(FAST), *cmd_args],
@@ -778,7 +1006,7 @@ class TestHardeningAndContracts(FastTestBase):
             self.assertEqual(r.returncode, 0, msg=f"cmd={cmd_args} stderr={r.stderr!r}")
             # Stream was reconfigured to UTF-8, so stdout decodes cleanly as UTF-8
             decoded = r.stdout.decode("utf-8")
-            if cmd_args[0] in ("outline", "section"):
+            if cmd_args[0] in ("outline", "section", "init-scan"):
                 self.assertIn("日本語", decoded)
                 self.assertIn("🚀", decoded)
 
