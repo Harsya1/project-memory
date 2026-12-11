@@ -81,11 +81,14 @@ Invoke directly as `/project-memory <subcommand>` in Antigravity, Claude Code, H
 
 | Command | Purpose |
 | :--- | :--- |
-| `/project-memory init` | Read README, architecture docs, PRDs, per-feature technical specs, manifests, and goals to create `.agents/skills/<repo-slug>/SKILL.md` as the initial build reference and propose 1–3 candidate topic skills. |
+| `/project-memory init` | Run `scripts/fast.py init-scan` for a `<= 8 KB` discovery digest, then targeted-read key README/architecture/PRD/manifest files to create `.agents/skills/<repo-slug>/SKILL.md` and propose 1–3 candidate topic skills. |
 | `/project-memory save [topic]` *(default)* | Extract or patch a procedural workflow skill at `.agents/skills/<topic-slug>/SKILL.md` (or `~/.agents/skills/<topic-slug>/SKILL.md` on explicit global request). |
 | `/project-memory audit [skill]` | Verify all `.agents/skills/*/SKILL.md` (or a named skill) against disk, fix drift, and prune fixed pitfalls. |
-| `/project-memory status` | Read-only inventory, line counts, strict validation, `.claude/skills` links, Hermes project trust, `AGENTS.md` trigger, and `.gitignore` check (`scripts/pm.py status`). |
-| `/project-memory wire` | Safely create `.claude/skills/<slug>` links (auto-copy on cross-OS/non-POSIX filesystems, or `--copy` for dual-boot shared NTFS), append the conditional `AGENTS.md` trigger, opt-in wire `Stop` hooks (`--hooks [antigravity,claude]`), and advise on per-OS `hermes skills trust` (`--trust-hermes` to run it). |
+| `/project-memory index` | Generate or refresh `.agents/INDEX.md` (`<= 1.5 KB` Level-0 table with `slug \| description \| lines \| refs`; verify round-trip consistency via `scripts/fast.py check`). |
+| `/project-memory outline [slug]` | Print a skill's heading skeleton, `references/` list, and verification checklist without loading the full `SKILL.md` (`scripts/fast.py outline <slug>` or `--all`). |
+| `/project-memory section <slug> <Names>` | Read named `##` sections in one batched call (`scripts/fast.py section <slug> "Procedure,Pitfalls"`). |
+| `/project-memory status` | Read-only inventory, line counts, strict validation, `.agents/INDEX.md` freshness, `.claude/skills` links, Hermes project trust, `AGENTS.md` trigger, and `.gitignore` check (`scripts/pm.py status`). |
+| `/project-memory wire` | Safely create `.claude/skills/<slug>` links (auto-copy on cross-OS/non-POSIX filesystems, or `--copy` for dual-boot shared NTFS), best-effort refresh `.agents/INDEX.md` (`--skip-index` to skip), append the conditional `AGENTS.md` trigger, opt-in wire `Stop` hooks (`--hooks [antigravity,claude]`), and advise on per-OS `hermes skills trust` (`--trust-hermes` to run it). |
 | `/project-memory drift` | Detect source changes since the last skill review (`scripts/pm.py drift`), mark reviewed (`--mark`), or run Git-history CI drift checks (`--ci`, optional `--fail-on-drift`). |
 | `/project-memory doctor` | Full `HEALTHY` / `UNHEALTHY` diagnostic across Python/git runtime, global harness links, Hermes `write_approval`, and target repo skills (`scripts/pm.py doctor`). |
 | `/project-memory update` | Check (`--check`) or apply fast-forward updates (`v<old> -> v<new>`) for git installs, or print the exact upgrade command for standalone installs (`scripts/pm.py update`). |
@@ -97,15 +100,17 @@ Every skill uses the standard `<skill-slug>/SKILL.md` folder layout (never flat 
 - **Topic / workflow skill (default):** `.agents/skills/api-be-fe-integration/SKILL.md`, `.agents/skills/bff-api-development/SKILL.md` — actionable playbook created or patched after non-trivial work (`references/workflow-skill-template.md`).
 - **Repo baseline (optional):** `.agents/skills/<repo-slug>/SKILL.md` — slim cross-cutting invariants and commands (`references/project-skill-template.md`).
 - **Cross-project global skill (explicit opt-in only):** `~/.agents/skills/<topic-slug>/SKILL.md` when you explicitly want a workflow reused across multiple repos.
+- **Level-0 Skills Index (`.agents/INDEX.md`):** Generated derived table (`<= 1.5 KB`, content-only columns `slug | description | lines | refs`, zero git-hash churn) created by `scripts/fast.py index` or `scripts/pm.py wire`. Target repositories should **commit `.agents/INDEX.md`** alongside `.agents/skills/` so fresh clones get Level-0 lookup immediately (if `.agents/` is gitignored, add `!.agents/INDEX.md` alongside `!.agents/skills/**`). Machine-level `install.py --uninstall` never touches target-repo content such as `.agents/INDEX.md`.
 
 ## Triggering Updates in Target Projects
 
-Skills are passive until invoked. Add this conditional Definition-of-Done rule to a target repo's `AGENTS.md` (and `CLAUDE.md` if used) so every harness knows when to extract or refine skills:
+Skills are passive until invoked. Add this index-first lookup + conditional Definition-of-Done rule to a target repo's `AGENTS.md` (and `CLAUDE.md` if used) so every harness knows how to look up and maintain skills:
 
 ```markdown
 ## Project Memory
 
-Before reporting a task complete after modifying 2+ source files or resolving a non-trivial workflow, integration, or repeated debugging trap: run `/project-memory save` (or `/project-memory audit`) and show the `project-memory:` status banner and diff for review.
+- **Skill lookup (index-first):** If `.agents/INDEX.md` exists, read it first to pick the relevant skill instead of scanning or loading every `SKILL.md` in full.
+- **Definition of Done:** Before reporting a task complete after modifying 2+ source files or resolving a non-trivial workflow, integration, or repeated debugging trap: run `/project-memory save` (or `/project-memory audit`) and show the `project-memory:` status banner and diff for review.
 ```
 
 ## Deterministic Automation (Hooks, Hermes Cron & CI Drift Net)
@@ -186,6 +191,9 @@ python3 skills/project-memory/scripts/pm.py update --check
 python3 skills/project-memory/scripts/pm.py status /path/to/target-repo
 python3 skills/project-memory/scripts/pm.py drift /path/to/target-repo
 python3 skills/project-memory/scripts/pm.py wire /path/to/target-repo --hooks --dry-run
+python3 skills/project-memory/scripts/fast.py index /path/to/target-repo --dry-run
+python3 skills/project-memory/scripts/fast.py check /path/to/target-repo
+python3 skills/project-memory/scripts/fast.py init-scan /path/to/target-repo --json
 python3 -m unittest discover -s tests -v
 bash -n install.sh
 ```

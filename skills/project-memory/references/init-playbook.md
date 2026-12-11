@@ -4,7 +4,11 @@ Use this playbook only when bootstrapping or refreshing a repository's initial b
 
 ## 1. Document Discovery Order
 
-Read authoritative repository sources before writing a single line:
+Start with a **single batched discovery scan** instead of serially reading 15–25 files:
+```bash
+python3 <skill-dir>/scripts/fast.py init-scan
+```
+Use the `<= 8 KB` structured digest (`ROOT MAP`, `OVERVIEW`, `MANIFESTS`, `DOCS & SPECS`, `EXISTING SKILLS`, `OMITTED`) to pick **2–5 high-signal files** for targeted reads before writing a single line, prioritizing:
 1. **Overview & agent rules:** `README.md`, `AGENTS.md`, `CLAUDE.md`, `CONTRIBUTING.md`.
 2. **Build & runtime manifests:** `package.json`, `pyproject.toml`, `go.mod`, `Cargo.toml`, `Makefile`, `Dockerfile*`, `docker-compose*.yml`, `.env.example`, `.github/workflows/*.yml`.
 3. **Goals, architecture & PRDs:** `ARCHITECTURE.md`, `SPEC.md`, `PRD*.md`, `docs/**`, `.requirement/**`, `adr/**`.
@@ -40,5 +44,6 @@ Do **not** blindly generate dozens of thin skill files during `init`.
 Resolve `<skill-dir>` as the directory containing `project-memory`'s `SKILL.md` (in Hermes: `${HERMES_SKILL_DIR}`).
 
 1. Run `python3 <skill-dir>/scripts/validate.py --strict-hermes .agents/skills/<repo-slug>/SKILL.md` until exit `0`.
-2. Run `python3 <skill-dir>/scripts/pm.py status` to report gitignore visibility, `.claude/skills/` symlink status, Hermes project trust, and `AGENTS.md` trigger status (suggest `/project-memory wire` if unwired).
-3. Emit `project-memory: Skill '<repo-slug>' created! (.agents/skills/<repo-slug>/SKILL.md)` (or `project-memory: Skill '<repo-slug>' patched (...)` if refreshing an existing baseline), followed by the diff/summary and candidate topic skills. Never auto-commit.
+2. Run `python3 <skill-dir>/scripts/fast.py index` to create/refresh `.agents/INDEX.md`.
+3. Run `python3 <skill-dir>/scripts/pm.py status` to report gitignore visibility, `.agents/INDEX.md` freshness, `.claude/skills/` symlink status, Hermes project trust, and `AGENTS.md` trigger status (suggest `/project-memory wire` if unwired).
+4. Emit `project-memory: Skill '<repo-slug>' created! (.agents/skills/<repo-slug>/SKILL.md)` (or `project-memory: Skill '<repo-slug>' patched (...)` if refreshing an existing baseline), followed by the diff/summary and candidate topic skills. Never auto-commit.
