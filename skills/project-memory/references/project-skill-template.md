@@ -36,7 +36,7 @@ Exact commands verified to run in this repository:
 
 Durable, recurring failure modes encountered in this repo and their verified fixes. Do not record transient broken commits or commit hashes (report those directly to the user); remove entries once fixed permanently.
 - **<Symptom or trap>:** <root cause and concrete fix>.
-oke 
+
 ## Related Skills
 
 List existing companion or legacy skills for this repo (remove this section if none exist). Agents accustomed to an existing skill may keep using it and cross-check here; when an older skill disagrees with current code on disk, this verified `SKILL.md` takes precedence.

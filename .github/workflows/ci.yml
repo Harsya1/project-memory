@@ -25,6 +25,9 @@ jobs:
         run: python install.py --dry-run
       - name: Smoke-test pm.py doctor
         run: python skills/project-memory/scripts/pm.py doctor .
+      - name: Smoke-test fast.py speed suite (including cp1252 Unicode canary)
+        run: |
+          python -c "import os, pathlib, subprocess, sys, tempfile; fast = str(pathlib.Path('skills/project-memory/scripts/fast.py').resolve()); tmp = tempfile.TemporaryDirectory(); root = pathlib.Path(tmp.name); sd = root / '.agents' / 'skills' / 'canary-skill'; sd.mkdir(parents=True); (sd / 'SKILL.md').write_text('---\nname: canary-skill\ndescription: Use when running CI canary.\n---\n# Canary — 日本語 🚀\n\n## Verification\n- [ ] pass\n', encoding='utf-8'); (root / 'README.md').write_text('# Canary — 日本語 🚀\n', encoding='utf-8'); env = dict(os.environ, PYTHONIOENCODING='cp1252'); [subprocess.run([sys.executable, fast, *a], cwd=str(root), env=env, check=True) for a in (('index',), ('check',), ('outline', 'canary-skill'), ('init-scan', str(root)))]; tmp.cleanup()"
       - name: Check install.sh wrapper (POSIX)
         if: runner.os != 'Windows'
         run: |
