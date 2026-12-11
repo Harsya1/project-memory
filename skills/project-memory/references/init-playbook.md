@@ -4,17 +4,24 @@ Use this playbook only when bootstrapping or refreshing a repository's initial b
 
 ## 1. Document Discovery Order
 
-Read authoritative repository sources before writing a single line:
-1. **Overview & agent rules:** `README.md`, `AGENTS.md`, `CLAUDE.md`, `CONTRIBUTING.md`.
-2. **Build & runtime manifests:** `package.json`, `pyproject.toml`, `go.mod`, `Cargo.toml`, `Makefile`, `Dockerfile*`, `docker-compose*.yml`, `.env.example`, `.github/workflows/*.yml`.
-3. **Goals, architecture & PRDs:** `ARCHITECTURE.md`, `SPEC.md`, `PRD*.md`, `docs/**`, `.requirement/**`, `adr/**`.
-4. **Per-feature technical specs & contracts:** OpenAPI/Swagger specs, GraphQL/DB schemas (`schema.prisma`, `*.sql`, `migrations/`), feature design docs.
-5. **Existing skills:** `.agents/skills/*/SKILL.md`, `.claude/skills/`, and any companion or legacy global skills covering this repo.
+Start with a **single batched discovery scan** instead of serially reading 15–25 files:
+```bash
+python3 <skill-dir>/scripts/fast.py init-scan
+```
+The `<= 8 KB` digest (`ROOT MAP`, `OVERVIEW`, `MANIFESTS`, `DOCS & SPECS`, `EXISTING SKILLS`, `OMITTED`) is a **verified on-disk scan**:
+- **Authoritative structure map:** `ROOT MAP` + its `Code tree` is the authoritative repository structure map; do **NOT** run `find`, `ls -R`, or glob commands for repo structure.
+- **No manifest re-reads (with WARN escape hatch):** Do **NOT** re-read files whose manifest or schema data already appears in `MANIFESTS` or `DOCS & SPECS` (`package.json`, `pyproject.toml`, `requirements*.txt`, `go.mod`, `Cargo.toml`, `Makefile`, `Dockerfile*`, `docker-compose*.yml`, `.env.example`, `.github/workflows/*.yml`, `schema.prisma`) — **EXCEPT** files that `init-scan` flagged with a `WARN` (max 2 manifest re-reads).
+- **Hard read budget (`<= 5` targeted reads total):** After `init-scan`, pick **2–5 high-signal files** for targeted `read_file` calls before writing `SKILL.md`:
+  1. **Core narrative docs (1–3 reads):** `README.md`, `ARCHITECTURE.md`, `PRD.md`, `AGENTS.md`/`CLAUDE.md`, or the highest-signal `docs/*.md` / `adr/*.md` needed for cross-cutting invariants (do **not** read every feature doc—defer deep per-feature specs to candidate topic skills).
+  2. **Code entry points (1–2 reads):** 1–2 entry points from `ROOT MAP`'s `Code tree` to confirm real implementation vs stub/doc claims.
+  3. **Warned manifests only (0–2 reads):** Only files `init-scan` warned on (if any).
+  4. **Existing skills (if present):** Triage via `.agents/INDEX.md` or `fast.py outline --all` rather than loading every `SKILL.md`.
 
 ## 2. Docs-vs-Code Conflict Rule
 
 PRDs and architecture docs frequently lag behind implementation.
-- Cross-check every folder boundary, route, API contract, env var, and build/test command against actual files on disk.
+- Treat `fast.py init-scan` outputs (`ROOT MAP` + `Code tree`, `MANIFESTS` scripts/deps/env keys/services/CI jobs, and `DOCS & SPECS` Prisma models) as verified on-disk facts—do not re-open clean manifests just to re-verify them.
+- Spot-check 1–2 code entry points from `Code tree` against architecture/PRD claims to catch unimplemented stubs or drifted boundaries.
 - Write **verified current truth** into `SKILL.md`; if a spec or PRD conflicts with the current codebase, flag the discrepancy directly to the user in your summary rather than copying stale doc claims.
 
 ## 3. Synthesize the Initial Build Reference
@@ -40,5 +47,6 @@ Do **not** blindly generate dozens of thin skill files during `init`.
 Resolve `<skill-dir>` as the directory containing `project-memory`'s `SKILL.md` (in Hermes: `${HERMES_SKILL_DIR}`).
 
 1. Run `python3 <skill-dir>/scripts/validate.py --strict-hermes .agents/skills/<repo-slug>/SKILL.md` until exit `0`.
-2. Run `python3 <skill-dir>/scripts/pm.py status` to report gitignore visibility, `.claude/skills/` symlink status, Hermes project trust, and `AGENTS.md` trigger status (suggest `/project-memory wire` if unwired).
-3. Emit `project-memory: Skill '<repo-slug>' created! (.agents/skills/<repo-slug>/SKILL.md)` (or `project-memory: Skill '<repo-slug>' patched (...)` if refreshing an existing baseline), followed by the diff/summary and candidate topic skills. Never auto-commit.
+2. Run `python3 <skill-dir>/scripts/fast.py index` to create/refresh `.agents/INDEX.md`.
+3. Run `python3 <skill-dir>/scripts/pm.py status` to report gitignore visibility, `.agents/INDEX.md` freshness, `.claude/skills/` symlink status, Hermes project trust, and `AGENTS.md` trigger status (suggest `/project-memory wire` if unwired).
+4. Emit `project-memory: Skill '<repo-slug>' created! (.agents/skills/<repo-slug>/SKILL.md)` (or `project-memory: Skill '<repo-slug>' patched (...)` if refreshing an existing baseline), followed by the diff/summary and candidate topic skills. Never auto-commit.

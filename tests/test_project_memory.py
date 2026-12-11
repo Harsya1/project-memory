@@ -1383,5 +1383,147 @@ class TestDriftAndHooks(unittest.TestCase):
             self.assertEqual(claude_settings.read_text(encoding="utf-8"), broken_raw)
 
 
+class TestFastIntegration(unittest.TestCase):
+    def test_wire_status_doctor_index_lifecycle_skip_and_stale(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            repo = root / "app-repo"
+            skill_dir = repo / ".agents" / "skills" / "api-be-fe-integration"
+            skill_dir.mkdir(parents=True)
+            skill_md = skill_dir / "SKILL.md"
+            skill_md.write_text(
+                "---\nname: api-be-fe-integration\ndescription: Use when wiring FE to BE.\n---\n# API\n",
+                encoding="utf-8",
+            )
+
+            # Before wire: status and doctor warn missing index (advisory, still exit 0 / HEALTHY)
+            st_miss = run_pm("status", str(repo), home=home)
+            self.assertEqual(st_miss.returncode, 0, msg=st_miss.stderr)
+            self.assertIn("Skills index: missing", st_miss.stdout)
+            self.assertIn("WARN  [index]", st_miss.stderr)
+
+            doc_miss = run_pm("doctor", str(repo), home=home)
+            self.assertEqual(doc_miss.returncode, 0, msg=doc_miss.stdout + doc_miss.stderr)
+            self.assertIn("Skills index missing at .agents/INDEX.md", doc_miss.stdout)
+
+            # --dry-run previews without creating INDEX.md
+            dry = run_pm("wire", str(repo), "--dry-run", home=home)
+            self.assertEqual(dry.returncode, 0, msg=dry.stderr)
+            self.assertIn("[dry-run] write .agents/INDEX.md", dry.stdout)
+            self.assertFalse((repo / ".agents" / "INDEX.md").exists())
+
+            # --skip-index skips writing INDEX.md
+            skipped = run_pm("wire", str(repo), "--skip-index", home=home)
+            self.assertEqual(skipped.returncode, 0, msg=skipped.stderr)
+            self.assertFalse((repo / ".agents" / "INDEX.md").exists())
+            agents_txt = (repo / "AGENTS.md").read_text(encoding="utf-8")
+            self.assertIn(".agents/INDEX.md", agents_txt)
+            self.assertIn("/project-memory save", agents_txt)
+
+            # Default wire writes INDEX.md and second run is idempotent
+            w1 = run_pm("wire", str(repo), home=home)
+            self.assertEqual(w1.returncode, 0, msg=w1.stderr)
+            self.assertIn("INDEX [index] wrote .agents/INDEX.md", w1.stdout)
+            self.assertTrue((repo / ".agents" / "INDEX.md").is_file())
+
+            w2 = run_pm("wire", str(repo), home=home)
+            self.assertEqual(w2.returncode, 0, msg=w2.stderr)
+            self.assertIn("OK    [index] .agents/INDEX.md up to date", w2.stdout)
+
+            # status and doctor now report ok / [PASS]
+            st_ok = run_pm("status", str(repo), home=home)
+            self.assertEqual(st_ok.returncode, 0, msg=st_ok.stderr)
+            self.assertIn("Skills index: ok", st_ok.stdout)
+
+            doc_ok = run_pm("doctor", str(repo), home=home)
+            self.assertEqual(doc_ok.returncode, 0, msg=doc_ok.stdout + doc_ok.stderr)
+            self.assertIn("[PASS] Skills index (.agents/INDEX.md) consistent", doc_ok.stdout)
+
+            # Edit skill -> status & doctor flag stale (advisory WARN, still exit 0)
+            skill_md.write_text(
+                "---\nname: api-be-fe-integration\ndescription: Use when wiring API v2.\n---\n# API\n",
+                encoding="utf-8",
+            )
+            st_stale = run_pm("status", str(repo), home=home)
+            self.assertEqual(st_stale.returncode, 0, msg=st_stale.stderr)
+            self.assertIn("Skills index: stale", st_stale.stdout)
+            self.assertIn("WARN  [index]", st_stale.stderr)
+
+            doc_stale = run_pm("doctor", str(repo), home=home)
+            self.assertEqual(doc_stale.returncode, 0, msg=doc_stale.stdout + doc_stale.stderr)
+            self.assertIn("[WARN] Skills index (.agents/INDEX.md) stale", doc_stale.stdout)
+
+            # Forced Windows cp1252 pipe encoding must not crash on em-dash / Unicode output
+            cp_env = make_home_env(home, {"PYTHONIOENCODING": "cp1252"})
+            r_st_cp = subprocess.run(
+                [sys.executable, str(PM_CLI), "status", str(repo)],
+                capture_output=True,
+                env=cp_env,
+                check=False,
+            )
+            self.assertEqual(r_st_cp.returncode, 0, msg=r_st_cp.stderr)
+            r_doc_cp = subprocess.run(
+                [sys.executable, str(PM_CLI), "doctor", str(repo)],
+                capture_output=True,
+                env=cp_env,
+                check=False,
+            )
+            self.assertEqual(r_doc_cp.returncode, 0, msg=r_doc_cp.stderr)
+            self.assertIn("Verdict: HEALTHY", r_doc_cp.stdout.decode("utf-8"))
+
+    def test_wire_best_effort_exception_and_missing_fast_module_degrade_cleanly(self) -> None:
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            s = repo / ".agents" / "skills" / "demo-flow"
+            s.mkdir(parents=True)
+            (s / "SKILL.md").write_text(
+                "---\nname: demo-flow\ndescription: Use when running demo flow.\n---\n# Demo\n",
+                encoding="utf-8",
+            )
+
+            # Unexpected error in fast_generate_index -> WARN on stderr, wire still exits 0
+            out_buf, err_buf = io.StringIO(), io.StringIO()
+            with (
+                mock.patch.object(pm, "fast_generate_index", side_effect=RuntimeError("unexpected parser bug")),
+                redirect_stdout(out_buf),
+                redirect_stderr(err_buf),
+            ):
+                rc = pm.cmd_wire(
+                    repo,
+                    dry_run=False,
+                    skip_claude=True,
+                    skip_agents_md=False,
+                    trust_hermes=False,
+                )
+            self.assertEqual(rc, 0)
+            self.assertIn("WARN  [index] failed to refresh .agents/INDEX.md", err_buf.getvalue())
+            self.assertTrue((repo / "AGENTS.md").is_file())
+
+            # Defensive import missing (fast_check_index=None) -> status & doctor warn without crashing
+            out_s, err_s = io.StringIO(), io.StringIO()
+            with (
+                mock.patch.object(pm, "fast_check_index", None),
+                redirect_stdout(out_s),
+                redirect_stderr(err_s),
+            ):
+                rc_st = pm.cmd_status(repo)
+            self.assertEqual(rc_st, 0)
+            self.assertIn("fast.py unavailable", out_s.getvalue())
+            self.assertIn("WARN  [index]", err_s.getvalue())
+
+            out_d, err_d = io.StringIO(), io.StringIO()
+            with (
+                mock.patch.object(pm, "fast_check_index", None),
+                redirect_stdout(out_d),
+                redirect_stderr(err_d),
+            ):
+                pm.cmd_doctor(repo)
+            self.assertIn("fast.py unavailable", out_d.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()
