@@ -23,7 +23,7 @@ Invoke as `/project-memory <subcommand>` (or `$project-memory` in Codex, or natu
 
 | Command | Action |
 | :--- | :--- |
-| `/project-memory init` | Read [init-playbook.md](./references/init-playbook.md). Run `python3 <skill-dir>/scripts/fast.py init-scan` for a `<= 8 KB` digest, then targeted-read 2–5 key docs/manifests to create/refresh `.agents/skills/<repo-slug>/SKILL.md` and propose 1–3 candidate topic skills. |
+| `/project-memory init` | Read [init-playbook.md](./references/init-playbook.md). Run `python3 <skill-dir>/scripts/fast.py init-scan` (digest is authoritative for manifests & repo layout; no manifest re-reads unless warned, no structural `find`/glob), then targeted-read `<= 5` narrative docs/entry points to create/refresh `.agents/skills/<repo-slug>/SKILL.md` and propose 1–3 candidate topic skills. |
 | `/project-memory save [topic]` *(default)* | Extract or patch a procedural workflow skill at `.agents/skills/<topic-slug>/SKILL.md` (or `~/.agents/skills/<topic-slug>/SKILL.md` only on explicit global request). |
 | `/project-memory audit [skill]` | Verify all `.agents/skills/*/SKILL.md` (or named skill) against disk, fix drift, prune fixed pitfalls, validate, and emit `patched` or `up to date`. |
 | `/project-memory index` | Run `python3 <skill-dir>/scripts/fast.py index` ([fast.py](./scripts/fast.py)): generate/refresh `.agents/INDEX.md` (`<= 1.5 KB` Level-0 table; verify with `fast.py check`). |
