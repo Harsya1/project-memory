@@ -1100,6 +1100,29 @@ class TestHardeningAndContracts(FastTestBase):
         expected = fast.build_index_md(fast._collect_rows(self.repo / ".agents" / "skills")[0])["markdown"]
         self.assertEqual((self.repo / ".agents" / "INDEX.md").read_text(encoding="utf-8"), expected)
 
+    def test_atomic_write_retries_transient_windows_sharing_error(self) -> None:
+        import _drift
+
+        target = self.repo / ".agents" / "INDEX.md"
+        real_replace = os.replace
+        calls = {"n": 0}
+
+        def flaky_replace(src: str, dst: str) -> None:
+            calls["n"] += 1
+            if calls["n"] < 3:
+                raise PermissionError(13, "Access is denied")
+            real_replace(src, dst)
+
+        with (
+            mock.patch.object(_drift, "_is_windows", return_value=True),
+            mock.patch.object(_drift.os, "replace", side_effect=flaky_replace),
+            mock.patch.object(_drift.time, "sleep"),
+        ):
+            _drift._atomic_write_text(target, "ok\n")
+
+        self.assertEqual(calls["n"], 3)
+        self.assertEqual(target.read_text(encoding="utf-8"), "ok\n")
+
     def test_windows_cp1252_pipe_encoding_does_not_crash_on_cjk_emoji(self) -> None:
         make_skill(
             self.repo,
