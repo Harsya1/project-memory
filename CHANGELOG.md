@@ -4,6 +4,27 @@ All notable changes to `project-memory` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] - 2026-12-11
+
+### Added
+- Zero-dependency Python 3.10+ stdlib speed suite (`skills/project-memory/scripts/fast.py`) adapting turn-cutting techniques into a cross-harness, file-based CLI with clean `stdout` (payload/JSON only) vs `stderr` (status/warnings/errors) contracts:
+  - `fast.py index` — deterministic Level-0 index at `.agents/INDEX.md` (`<= 1.5 KB` hard UTF-8 cap, content-only columns `slug | description | lines | refs`, 6-rung trim ladder with terminal `(+K more skills)` row, zero `git` calls, CRLF-tolerant idempotence, atomic LF writes via `_drift._atomic_write_text()`, `--dry-run`, `--json`).
+  - `fast.py check` — golden-master round-trip index verifier with granular `MISSING` / `PHANTOM` / `STALE` diagnostics (`exit 0` on clean/empty repos, `exit 1` on drift or phantom leftover index).
+  - `fast.py outline <slug> | --all` — fence-aware heading skeleton + `references/` list + verification block (`## Verification` and `## Commands & Verification`), case-insensitive/prefix slug lookup, line-boundary UTF-8 caps (`2 KB` single / `8 KB` `--all` 4-rung shrink ladder).
+  - `fast.py section <slug> "Procedure,Pitfalls"` — batched multi-section reader (`exact -> unique prefix -> unique substring`) ignoring fenced `## ` headings, emitting partial resolved hits to `stdout` while reporting missing/ambiguous errors to `stderr`.
+  - `fast.py init-scan` — single-call `<= 8 KB` discovery digest in fixed canonical section order (`ROOT MAP -> OVERVIEW -> MANIFESTS -> DOCS & SPECS -> EXISTING SKILLS -> OMITTED`) featuring an entry-point-first `Code tree` (`<= 15` paths inside `ROOT MAP`), global secret denylist across all subdirectories (allowing key-only `.env.example`/`.env.sample`/`.env.template`), Python 3.10 TOML fallback, depth-2 monorepo `*/package.json`, `requirements*.txt`, fail-open YAML-less `docker-compose`/GitHub Actions extractors, `utf-8-sig` BOM handling, and symlink-loop/newline-filename guards.
+- `pm.py` index lifecycle integration with defensive `try/except ImportError` fallback: best-effort `.agents/INDEX.md` refresh in `pm.py wire` (`--skip-index` opt-out, `--dry-run` preview), advisory freshness reporting in `pm.py status` and `pm.py doctor`, and non-mutating post-fast-forward stale index warnings in `pm.py update`.
+- Dedicated offline cross-OS test suite (`tests/test_fast.py`, 36 tests covering trim/shrink ladders, double-run/shuffle/`PYTHONHASHSEED` determinism, symlink loops, newline-filename injection, exact UTF-8 byte boundaries, parallel atomic writes, and `PYTHONIOENCODING=cp1252` CJK/emoji output) plus a 3-OS CI `cp1252` Unicode canary in `.github/workflows/ci.yml`.
+
+### Changed
+- Updated `AGENTS_MD_SNIPPET` in `pm.py` and `README.md` to combine index-first `.agents/INDEX.md` lookup with the conditional Definition-of-Done `/project-memory save` rule.
+- Updated `skills/project-memory/SKILL.md` (`index`, `outline`, `section`, Step 1 index-first triage, Step 5 `fast.py index` refresh) and `skills/project-memory/references/init-playbook.md` to make `fast.py init-scan` authoritative for repo layout (`ROOT MAP` + `Code tree`) and clean manifests (explicitly forbidding structural `find`/glob and manifest re-reads except up to 2 `WARN`-flagged manifests, with a hard `<= 5` targeted-read budget).
+- Documented `.agents/INDEX.md` commit guidance (`!.agents/INDEX.md`), upgrade steps from `v1.1.x`, and repository branch conventions (`sandbox` = incubation, `main` = mirror trunk, `v1` = default release branch) in `README.md`.
+
+### Fixed
+- Reconfigured `sys.stdout` and `sys.stderr` to UTF-8 (`errors="replace"`) in `fast.py` and `pm.py` entry points to prevent `UnicodeEncodeError` crashes on native Windows `cp1252` pipes when outputting CJK/emoji headings or non-ASCII paths.
+- Removed a stray `oke ` typo in `skills/project-memory/references/project-skill-template.md`.
+
 ## [1.1.2] - 2026-12-10
 
 ### Added

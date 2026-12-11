@@ -81,7 +81,7 @@ Invoke directly as `/project-memory <subcommand>` in Antigravity, Claude Code, H
 
 | Command | Purpose |
 | :--- | :--- |
-| `/project-memory init` | Run `scripts/fast.py init-scan` for a `<= 8 KB` discovery digest, then targeted-read key README/architecture/PRD/manifest files to create `.agents/skills/<repo-slug>/SKILL.md` and propose 1–3 candidate topic skills. |
+| `/project-memory init` | Run `scripts/fast.py init-scan` for an authoritative `<= 8 KB` digest (`ROOT MAP` + `Code tree`, manifests, schemas, docs; no structural `find`/glob and no manifest re-reads unless warned), then targeted-read `<= 5` narrative docs/entry points to create `.agents/skills/<repo-slug>/SKILL.md` and propose 1–3 candidate topic skills. |
 | `/project-memory save [topic]` *(default)* | Extract or patch a procedural workflow skill at `.agents/skills/<topic-slug>/SKILL.md` (or `~/.agents/skills/<topic-slug>/SKILL.md` on explicit global request). |
 | `/project-memory audit [skill]` | Verify all `.agents/skills/*/SKILL.md` (or a named skill) against disk, fix drift, and prune fixed pitfalls. |
 | `/project-memory index` | Generate or refresh `.agents/INDEX.md` (`<= 1.5 KB` Level-0 table with `slug \| description \| lines \| refs`; verify round-trip consistency via `scripts/fast.py check`). |
@@ -174,9 +174,11 @@ When one repository on a shared partition (NTFS / exFAT) is accessed from multip
 - **Repo-local project skills (`.agents/skills/`):** Never auto-mutated by Hermes's global background curator. To allow Hermes to load project-local skills in a repo, explicitly trust the project once with `hermes skills trust <repo>` (or run `python3 skills/project-memory/scripts/pm.py wire <repo> --trust-hermes`).
 - **Global meta-skill symlink (`~/.hermes/skills/project-memory`):** Global user skills are agent-writable by default in Hermes. To prevent background reviews from mutating `project-memory` itself, set `skills.write_approval: true` in `~/.hermes/config.yaml` and review staged edits via `/skills pending` and `/skills diff`.
 
-## Distribution
+## Distribution & Branches
 
-Because `project-memory` follows `agentskills.io` and Hermes HARDLINE metadata, releases can be published directly from a tagged `main` commit:
+- **Branch convention:** `v1` is the default release branch (release tags such as `v1.2.0` always land on `v1`), `main` is synced as the mirror trunk, and `sandbox` is used for incubation.
+- **Upgrading from `v1.1.x`:** Symlinked/junctioned git installs get `fast.py` automatically after `git pull` (or `/project-memory update`). Standalone/copied machine-level installs (`install.py --copy` or `npx skills add`) should pull the latest `v1` and re-run `python3 install.py` (or `npx skills add Harsya1/project-memory`) so `scripts/fast.py` is installed alongside `pm.py`.
+- Because `project-memory` follows `agentskills.io` and Hermes HARDLINE metadata, releases can be published directly from a tagged `v1` commit:
 
 ```bash
 hermes skills publish skills/project-memory --to github --repo Harsya1/project-memory
